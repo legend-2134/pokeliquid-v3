@@ -1,0 +1,18 @@
+[package]
+name = "pl-vamm"
+version = "0.1.0"
+edition = "2021"
+description = "Pokeliquid v3.5 — Zero-Seed, Zero-Cap, Wash-Trade-Proof vAMM + Capped Funding Perpetuals (Pinocchio sBPF v3)"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+pinocchio = "=0.8.4"
+
+[profile.release]
+overflow-checks = true
+lto = "fat"
+codegen-units = 1
+opt-level = "s"
+strip = "symbols"

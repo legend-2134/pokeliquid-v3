@@ -1,0 +1,18 @@
+[package]
+name = "pl-mm-vault"
+version = "0.1.0"
+edition = "2021"
+description = "Pokeliquid v3 — Open, Non-Custodial, Closed-Loop JIT Market-Maker Vault (Pinocchio sBPF v3)"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+pinocchio = "=0.8.4"
+
+[profile.release]
+overflow-checks = true
+lto = "fat"
+codegen-units = 1
+opt-level = "s"
+strip = "symbols"

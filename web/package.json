@@ -1,0 +1,10 @@
+{
+  "name": "pokeliquid-v3-web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "mkdir -p dist && bun build src/app.ts --outfile dist/app.js --target browser --minify && cp index.html styles.css dist/",
+    "test": "bun test"
+  }
+}

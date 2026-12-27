@@ -1,0 +1,14 @@
+name = "pokeliquid-formal"
+version = "0.1.0"
+defaultTargets = ["Pokeliquid", "verify-vectors"]
+
+[leanOptions]
+autoImplicit = false
+warningAsError = true
+
+[[lean_lib]]
+name = "Pokeliquid"
+
+[[lean_exe]]
+name = "verify-vectors"
+root = "VerifyVectors"

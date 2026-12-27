@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Pokeliquid — The Pokémon Card Perpetuals Shop</title>
+    <link rel="icon" type="image/png" href="/favicon.png" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <meta property="og:title" content="Pokeliquid — Trustless Pokémon TCG Perpetuals" />
+    <meta property="og:image" content="/og-image.jpg" />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <header class="shop-header">
+      <button id="btn-home-logo" class="brand-link" type="button">
+        <img src="/logo-wordmark.png" alt="Pokeliquid" class="brand-wordmark" />
+        <span class="brand-pill">vAMM · Zero Caps · Lean 4 Verified</span>
+      </button>
+
+      <nav class="nav-pills">
+        <button id="nav-shop" class="nav-pill active" type="button">Shop</button>
+        <button id="nav-trade" class="nav-pill" type="button">Trade</button>
+        <button id="nav-earn" class="nav-pill" type="button">Earn / MM Vault</button>
+        <button id="nav-verify" class="nav-pill" type="button">Verify</button>
+      </nav>
+
+      <div class="header-actions">
+        <span id="hdr-usdc" class="wallet-bal-chip hidden">$0.00</span>
+        <button id="btn-refresh" class="btn-ghost" type="button">Refresh</button>
+        <button id="btn-wallet" class="btn-primary" type="button">Connect Wallet</button>
+      </div>
+    </header>
+
+    <div id="toast" class="toast hidden"></div>
+
+    <!-- ===================== VIEW 1: CARD SHOP SHELVES ===================== -->
+    <div id="view-shop">
+      <div class="shop-band">
+        <img src="/shop/band.jpg" alt="" />
+        <div class="shop-band-fade"></div>
+      </div>
+
+      <div class="page-wrap">
+        <div class="shop-toolbar">
+          <div class="chip-row">
+            <button class="chip active" data-filter="all" type="button">All Markets</button>
+            <button class="chip" data-filter="index" type="button">Indexes (5×)</button>
+            <button class="chip" data-filter="sealed" type="button">Sealed Boxes (5×)</button>
+            <button class="chip" data-filter="single" type="button">Chase Slabs (3×)</button>
+          </div>
+          <input id="shop-search" class="search-input" type="text" placeholder="Search Charizard, Umbreon, 151…" />
+        </div>
+
+        <section id="shelf-featured" class="shelf-section">
+          <div class="shelf-head">
+            <div class="shelf-plaque-wrap">
+              <span class="shelf-plaque">Indexes &amp; Sealed Boxes</span>
+              <span class="shelf-note">5× max leverage · $100k–$250k virtual depth · zero OI caps</span>
+            </div>
+          </div>
+          <div id="grid-featured" class="slab-grid"></div>
+          <div class="wood-ledge"></div>
+        </section>
+
+        <section id="shelf-cards" class="shelf-section">
+          <div class="shelf-head">
+            <div class="shelf-plaque-wrap">
+              <span class="shelf-plaque">Modern Chase Slabs</span>
+              <span class="shelf-note">3× max leverage · wash-trade-proof 2 bps/hr funding cap</span>
+            </div>
+          </div>
+          <div id="grid-cards" class="slab-grid"></div>
+          <div class="wood-ledge"></div>
+        </section>
+
+        <div class="earn-banner">
+          <div>
+            <h3 style="margin:0 0 4px;color:#f3e3c3;">Want to be the Card Shop Market Maker?</h3>
+            <div class="muted">
+              Deposit USDC into the Open Non-Custodial MM Vault (<strong id="banner-vault-nav">$0.00 NAV</strong>) ·
+              0% vault fee · earns vAMM spread &amp; funding automatically.
+            </div>
+          </div>
+          <button id="btn-go-earn" class="btn-primary" type="button">Open MM Vault →</button>
+        </div>
+      </div>
+
+      <div class="shop-counter">
+        <img src="/shop/strip.jpg" alt="" />
+        <div class="shop-counter-fade"></div>
+      </div>
+    </div>
+
+    <!-- ===================== VIEW 2: FULL TRADE SCREEN ===================== -->
+    <div id="view-trade" class="hidden">
+      <div class="page-wrap">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;gap:10px;flex-wrap:wrap;">
+          <button id="btn-back-shop" class="btn-ghost" type="button">← Back to Card Shop</button>
+          <span id="trade-feed-status" class="pill muted">—</span>
+        </div>
+
+        <div id="trade-market-strip" class="trade-market-strip"></div>
+
+        <div class="trade-layout">
+          <!-- Left: Graded Slab Showcase -->
+          <div class="card" style="text-align:center;">
+            <div id="trade-slab-preview"></div>
+            <div id="trade-pdas" class="mono muted small mt" style="word-break:break-all;">—</div>
+          </div>
+
+          <!-- Right: Live Stats + Trade Ticket + Positions -->
+          <div style="display:flex;flex-direction:column;gap:16px;">
+            <div class="card">
+              <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;">
+                <div>
+                  <h2 id="mkt-title" style="font-size:20px;">Loading…</h2>
+                  <div id="mkt-subtitle" class="muted">Direct Solana Mainnet vAMM</div>
+                </div>
+                <span id="stat-fee" class="pill ok">0.15% fee · 2 bps/hr cap</span>
+              </div>
+
+              <div class="stats-row">
+                <div class="stat-box">
+                  <span class="stat-lbl">vAMM Mark Price</span>
+                  <div id="stat-mark" class="stat-val">—</div>
+                  <div id="stat-prem" class="small muted">—</div>
+                </div>
+                <div class="stat-box">
+                  <span class="stat-lbl">TCGplayer Oracle</span>
+                  <div id="stat-oracle" class="stat-val">—</div>
+                  <div id="stat-seq" class="small muted">—</div>
+                </div>
+                <div class="stat-box">
+                  <span class="stat-lbl">Long / Short OI</span>
+                  <div id="stat-oi" class="stat-val">0.00 / 0.00</div>
+                  <div id="stat-depth" class="small muted">Depth —</div>
+                </div>
+                <div class="stat-box">
+                  <span class="stat-lbl">Insurance Buffer</span>
+                  <div id="stat-ins" class="stat-val long-txt">$0.00</div>
+                  <div class="small muted">Self-funded</div>
+                </div>
+              </div>
+
+              <div class="depth-bar"><div id="bar-long" class="depth-long" style="width:50%"></div></div>
+              <div id="stat-skew" class="small muted">—</div>
+            </div>
+
+            <div class="two-col">
+              <div class="card">
+                <h3>Instant vAMM Perp Trade</h3>
+                <div class="side-toggle">
+                  <button id="side-long" class="side-btn long active" type="button">↑ LONG</button>
+                  <button id="side-short" class="side-btn short" type="button">↓ SHORT</button>
+                </div>
+
+                <label>Margin Collateral (USDC)</label>
+                <input id="in-collat" type="text" value="25.00" placeholder="25.00" />
+
+                <label style="display:flex;justify-content:space-between;">
+                  <span>Leverage</span>
+                  <strong id="lbl-lev-val" style="color:#e3c27a;">2.0×</strong>
+                </label>
+                <input id="in-lev" type="range" min="1" max="5" step="0.5" value="2" />
+
+                <label id="lbl-notional">Notional Position Size (USDC)</label>
+                <input id="in-notional" type="text" value="50.00" placeholder="50.00" />
+
+                <p class="small muted">
+                  Executes directly on-chain in 1 transaction (0.15% fee → in-market insurance, 0% protocol cut).
+                  TCGplayer only drives capped zero-sum funding (2 bps/hr max).
+                </p>
+                <button id="btn-vamm-open" class="btn-green full" type="button">Open Instant LONG Position</button>
+              </div>
+
+              <div class="card">
+                <h3>Your Wallet &amp; Cranks</h3>
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:8px;">
+                  <div class="stat-box">
+                    <span class="stat-lbl">Liquid USDC</span>
+                    <div id="bal-usdc" style="font-size:16px;font-weight:800;">$0.00</div>
+                  </div>
+                  <div class="stat-box">
+                    <span class="stat-lbl">Open Positions</span>
+                    <div id="bal-pos-cnt" style="font-size:16px;font-weight:800;">0</div>
+                  </div>
+                </div>
+
+                <h3 class="mt">Permissionless Protocol Cranks</h3>
+                <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
+                  <button id="btn-vamm-fund" class="btn-secondary" type="button">ApplyFunding (Hourly Zero-Sum Funding)</button>
+                  <button id="btn-settle-twap" class="btn-warn" type="button">SettleTwap (30-Day Dead-Oracle Sunset)</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <h3>Open Positions on This Market</h3>
+              <table>
+                <thead>
+                  <tr>
+                    <th>Side</th>
+                    <th>Units</th>
+                    <th>Entry Notional</th>
+                    <th>Margin</th>
+                    <th>Live Equity</th>
+                    <th>Owner</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody id="positions-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===================== VIEW 3: EARN / OPEN MM VAULT ===================== -->
+    <div id="view-earn" class="hidden">
+      <div class="page-wrap">
+        <div class="earn-banner">
+          <div>
+            <h2 style="margin:0 0 6px;color:#f3e3c3;">Open vAMM Market-Maker Vault</h2>
+            <div class="muted">
+              Anyone can deposit USDC (0% deposit/withdraw/performance fee) and earn curve-arb spread +
+              funding across all 10 Pokémon TCG vAMM markets.
+            </div>
+            <div id="mm-pda" class="mono small muted" style="margin-top:6px;">—</div>
+          </div>
+          <span id="mm-badge" class="pill ok">Non-Custodial · Closed-Loop</span>
+        </div>
+
+        <div class="card">
+          <div class="stats-row" style="margin-top:0;">
+            <div class="stat-box">
+              <span class="stat-lbl">Vault Live NAV</span>
+              <div id="mm-nav" class="stat-val">$0.00</div>
+              <div id="mm-share-px" class="small muted">$1.0000 / share</div>
+            </div>
+            <div class="stat-box">
+              <span class="stat-lbl">Free Liquid USDC</span>
+              <div id="mm-free" class="stat-val long-txt">$0.00</div>
+              <div class="small muted">20% instant reserve floor</div>
+            </div>
+            <div class="stat-box">
+              <span class="stat-lbl">Active Arb / JIT</span>
+              <div id="mm-deployed" class="stat-val">$0.00</div>
+              <div class="small muted">25% max per market</div>
+            </div>
+            <div class="stat-box">
+              <span class="stat-lbl">Your MM Shares</span>
+              <div id="mm-user-sh" class="stat-val">0.0000</div>
+              <div id="mm-user-val" class="small muted">$0.00</div>
+            </div>
+          </div>
+
+          <div class="two-col mt">
+            <div class="stat-box" style="padding:16px;">
+              <h3 style="margin:0 0 6px;">Deposit USDC</h3>
+              <label>Amount (USDC)</label>
+              <input id="in-mm-dep" type="text" value="25.00" placeholder="25.00" />
+              <button id="btn-mm-dep" class="btn-green full mt" type="button">Deposit USDC &amp; Mint MM Shares</button>
+            </div>
+            <div class="stat-box" style="padding:16px;">
+              <h3 style="margin:0 0 6px;">Withdraw USDC</h3>
+              <label>Burn MM Shares (6-dec units)</label>
+              <input id="in-mm-wd" type="text" value="25.00" placeholder="25.00" />
+              <button id="btn-mm-wd" class="btn-secondary full mt" type="button">Burn MM Shares &amp; Withdraw USDC</button>
+            </div>
+          </div>
+
+          <p class="small muted mt">
+            Closed-loop smart contract guarantees (verified in Lean 4 + <code>lean-svm</code>): the bot key has
+            <strong>zero withdrawal privilege</strong>, funds can only enter pinned <code>pl-vamm</code> markets,
+            and anyone can permissionlessly unwind positions after 30 minutes of bot inactivity.
+          </p>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===================== VIEW 4: VERIFY & DIRECT RPC ===================== -->
+    <div id="view-verify" class="hidden">
+      <div class="page-wrap">
+        <div class="two-col">
+          <div class="card">
+            <h3>Direct Solana JSON-RPC Config (Zero Backend)</h3>
+            <p class="small muted">
+              This site talks directly from your browser to Solana Mainnet — point it at any RPC you trust.
+            </p>
+            <label>RPC Endpoint</label>
+            <input id="cfg-rpc" type="text" placeholder="https://api.mainnet-beta.solana.com" />
+            <label>pl-vamm Program ID</label>
+            <input id="cfg-vamm-prog" type="text" class="mono" />
+            <label>pl-oracle Program ID</label>
+            <input id="cfg-oracle-prog" type="text" class="mono" />
+            <label>pl-mm-vault Program ID</label>
+            <input id="cfg-vault-prog" type="text" class="mono" />
+            <label>USDC Mint</label>
+            <input id="cfg-usdc-mint" type="text" class="mono" />
+            <button id="btn-save-cfg" class="btn-primary full mt" type="button">Save RPC Config</button>
+          </div>
+
+          <div class="card">
+            <h3>Formal Verification &amp; On-Chain Contracts</h3>
+            <p class="muted">
+              Every single mathematical invariant and deployed sBPF v3 bytecode binary is formally verified in
+              <strong>Lean 4</strong> with zero escape hatches and independently re-checked by both
+              <code>leanchecker</code> and <code>nanoda_bin</code>.
+            </p>
+            <ul style="line-height:1.8;padding-left:18px;color:#d8c8b0;">
+              <li><strong>74 Pure Lean 4 Theorems:</strong> Curve K-preservation, round-trip zero-free-money, strict zero-sum funding, bounded oracle impact, non-dilutive MM Vault NAV, 0-dust exit.</li>
+              <li><strong>38 <code>lean-svm</code> Bytecode Theorems:</strong> ELF load, static verifier &amp; SIMD-0500 deployability over pinned mainnet binaries.</li>
+              <li><strong><code>pl-vamm</code>:</strong> <code class="mono">2WFyY2Uer6jaxijMJd4LWTjujzcBhCTCP4d1e9u11n4K</code></li>
+              <li><strong><code>pl-oracle</code>:</strong> <code class="mono">UwSAmE9q5LYXvZ9fuPWL8KqgR2xsSrvxqHMYBNy66Yz</code></li>
+              <li><strong><code>pl-mm-vault</code>:</strong> <code class="mono">FkJodVZudvfkG4Ay9GGd7rguG1G1X3J5McainCt6cji3</code></li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

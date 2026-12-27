@@ -1,0 +1,29 @@
+[package]
+name = "pokeliquid-zktls-prover"
+version = "0.1.0"
+edition = "2021"
+description = "Real BN254 Groth16 R1CS prover & EIP-197 serializer for Pokeliquid v3 pl-oracle (alt_bn128)"
+
+[dependencies]
+ark-bn254 = "0.5"
+ark-ec = "0.5"
+ark-ff = "0.5"
+ark-groth16 = "0.5"
+ark-relations = "0.5"
+ark-snark = "0.5"
+ark-std = "0.5"
+sha2 = "0.10"
+ureq = { version = "2.12", features = ["json"] }
+serde_json = "1"
+hex = "0.4"
+
+[dev-dependencies]
+litesvm = { version = "=0.18.4", features = ["precompiles"] }
+solana-address = { version = "2.7", features = ["curve25519", "decode", "std"] }
+solana-instruction = "3"
+solana-keypair = "3"
+solana-signer = "3"
+solana-transaction = { version = "4", features = ["serde", "wincode"] }
+solana-account = "4"
+solana-clock = "3"
+solana-transaction-error = "3"

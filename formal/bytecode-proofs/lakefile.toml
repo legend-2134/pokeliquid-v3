@@ -1,0 +1,16 @@
+name = "pokeliquid-bytecode-proofs"
+version = "0.1.0"
+defaultTargets = ["BytecodeProofs"]
+
+[leanOptions]
+autoImplicit = false
+linter.unusedSimpArgs = false
+
+# lean-svm (AGPL-3.0): local checkout pinned at 23b1d07a9cd7 (same as ZapLabs).
+[[require]]
+name = "svm"
+path = "/home/qwen/pump-zap-lp/formal/bytecode-proofs/.lake/packages/svm"
+
+[[lean_lib]]
+name = "BytecodeProofs"
+moreLeanArgs = ["--tstack=1048576"]

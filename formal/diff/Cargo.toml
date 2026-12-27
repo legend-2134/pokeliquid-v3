@@ -1,0 +1,12 @@
+[package]
+name = "pokeliquid-formal-diff"
+version = "0.1.0"
+edition = "2021"
+publish = false
+build = "build.rs"
+
+[dependencies]
+
+[profile.release]
+overflow-checks = true
+panic = "unwind"

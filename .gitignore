@@ -1,0 +1,4 @@
+.lake/
+target/
+node_modules/
+*.log
