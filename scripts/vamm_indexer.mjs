@@ -151,6 +151,7 @@ function buildPdaLookup() {
       if (!im || !pm) continue;
       const tm = blk.match(/"?tcgplayerId"?\s*:\s*(\d+)/);
       const nm = blk.match(/"?subtitle"?\s*:\s*"([^"]+)"/) || blk.match(/"?name"?\s*:\s*"([^"]+)"/);
+      const imgm = blk.match(/"?image"?\s*:\s*"([^"]+)"/);
       const ty = blk.match(/"?type"?\s*:\s*"(CARDS|SEALED|INDEX)"/);
       const midHash = crypto.createHash("sha256").update(`pokeliquid:v35:cat:${im[1]}`).digest();
       const [oraclePk] = PublicKey.findProgramAddressSync([Buffer.from("pl_oracle"), midHash], PL_ORACLE);
@@ -158,10 +159,13 @@ function buildPdaLookup() {
       const k = mktPk.toBase58();
       if (!map.has(k)) {
         const t = ty ? ty[1] : "CARDS";
+        const cleanSub = (nm ? nm[1] : im[1]).replace(/\\u00B7/gi, "·");
         map.set(k, {
           marketId: im[1],
           pam: pm[1],
-          name: (nm ? nm[1] : im[1]).split("·")[0].trim(),
+          name: cleanSub.split("·")[0].trim(),
+          subtitle: cleanSub,
+          image: imgm ? imgm[1] : (tm ? `https://tcgplayer-cdn.tcgplayer.com/product/${tm[1]}_in_400x400.jpg` : ""),
           tcgplayerId: tm ? Number(tm[1]) : null,
           category: t === "INDEX" ? "index" : t === "SEALED" ? "sealed" : "single",
           oraclePda: oraclePk.toBase58(),
@@ -240,8 +244,8 @@ async function verifyOracleAttestor(conn, oraclePda) {
   try {
     const info = await conn.getAccountInfo(new PublicKey(oraclePda), "confirmed");
     if (!info || info.data.length < 72) return false;
-    // pl_oracle header: [0..8] magic "PLORAC01", [8..40] market_id, [40..72] attestor
-    if (Buffer.from(info.data.subarray(0, 8)).toString("ascii") !== "PLORAC01") return false;
+    // pl_oracle header: [0..8] magic "PLORCL01", [8..40] market_id, [40..72] attestor
+    if (Buffer.from(info.data.subarray(0, 8)).toString("ascii") !== "PLORCL01") return false;
     const att = new PublicKey(info.data.subarray(40, 72)).toBase58();
     return att === ATTESTOR_PK;
   } catch {
@@ -332,22 +336,54 @@ async function registerCustomTcgMarket(conn, lookup, productId, explicitTitle) {
 
 async function ensureCatalogMarketInManifest(conn, meta) {
   if (!meta || !meta.tcgplayerId || !meta.oraclePda || !meta.vammMarketPda) return false;
-  const list = loadManifest();
-  if (list.some((x) => x.vamm_market_pda === meta.vammMarketPda)) return false;
   if (!(await verifyOracleAttestor(conn, meta.oraclePda))) return false;
-  return appendToManifestIfNew({
-    symbol: meta.pam.slice(0, 16),
-    name: meta.name || meta.marketId,
-    category: meta.category || "single",
-    market_id_hex: meta.marketIdHex,
-    tcgplayer_ids: [[Number(meta.tcgplayerId), "Auto"]],
-    oracle_pda: meta.oraclePda,
-    vamm_market_pda: meta.vammMarketPda,
-    vamm_vault_usdc: meta.vammVaultUsdc,
-    init_quote_depth_usdc: meta.category === "index" ? 50000 : meta.category === "sealed" ? 25000 : 10000,
-    max_leverage: meta.category === "single" ? 3 : 5,
-    max_funding_bps_hr: 2,
-  });
+  let changed = false;
+
+  const list = loadManifest();
+  const isFlagship = list.slice(0, 25).some((x) => x.vamm_market_pda === meta.vammMarketPda);
+  if (!list.some((x) => x.vamm_market_pda === meta.vammMarketPda)) {
+    appendToManifestIfNew({
+      symbol: meta.pam.slice(0, 16),
+      name: meta.name || meta.marketId,
+      category: meta.category || "single",
+      market_id_hex: meta.marketIdHex,
+      tcgplayer_ids: [[Number(meta.tcgplayerId), "Auto"]],
+      oracle_pda: meta.oraclePda,
+      vamm_market_pda: meta.vammMarketPda,
+      vamm_vault_usdc: meta.vammVaultUsdc,
+      init_quote_depth_usdc: meta.category === "index" ? 50000 : meta.category === "sealed" ? 25000 : 10000,
+      max_leverage: meta.category === "single" ? 3 : 5,
+      max_funding_bps_hr: 2,
+    });
+    changed = true;
+  }
+
+  // Also publish every non-flagship spun-up market to custom-markets.json so it shows live in the Card Shop!
+  if (!isFlagship) {
+    const customList = loadCustomMarkets();
+    if (!customList.some((c) => c.vammMarketPda === meta.vammMarketPda)) {
+      customList.unshift({
+        id: meta.marketId,
+        priceApiMarket: meta.pam,
+        name: `${meta.marketId}-PERP`,
+        subtitle: meta.subtitle || meta.name || meta.marketId,
+        type: meta.category === "sealed" ? "SEALED" : "CARDS",
+        badge: meta.category === "sealed" ? "SEALED" : "LIVE",
+        live: true,
+        maxLeverage: meta.category === "single" ? 3 : 5,
+        tcgplayerId: Number(meta.tcgplayerId),
+        image: meta.image || `https://tcgplayer-cdn.tcgplayer.com/product/${meta.tcgplayerId}_in_400x400.jpg`,
+        oraclePda: meta.oraclePda,
+        vammMarketPda: meta.vammMarketPda,
+        vammVaultUsdc: meta.vammVaultUsdc,
+        marketIdHex: meta.marketIdHex,
+        createdAt: Math.floor(Date.now() / 1000),
+      });
+      saveCustomMarkets(customList);
+      changed = true;
+    }
+  }
+  return changed;
 }
 
 async function startupScanOnChainMarkets(conn, lookup) {
@@ -364,7 +400,10 @@ async function startupScanOnChainMarkets(conn, lookup) {
         if (await ensureCatalogMarketInManifest(conn, meta)) added++;
       }
     }
-    if (added > 0) console.log(`[vamm-indexer] startup scan auto-added +${added} live catalog markets to cranker/mmbot manifest`);
+    if (added > 0) {
+      console.log(`[vamm-indexer] startup scan auto-added +${added} live markets to manifest & custom-markets.json`);
+      pushGist([["custom-markets.json", CUSTOM_FILE]]);
+    }
   } catch (e) {
     console.error("[vamm-indexer] startup scan err:", e.message);
   }
@@ -494,12 +533,12 @@ async function pollOnce(conn, lookup, state, cursor) {
       const tag = data[0];
       const accIdxs = ix.accountKeyIndexes || ix.accounts || [];
 
-      // Tag 0: CreateVammMarket — auto-enroll catalog market into cranker & MM bot manifest!
+      // Tag 0: CreateVammMarket — auto-enroll catalog market into cranker, MM bot & custom-markets.json!
       if (tag === 0) {
         const marketPda = keys[accIdxs[3]] || "";
         const meta = lookup.get(marketPda);
         if (meta && meta.tcgplayerId) {
-          await ensureCatalogMarketInManifest(conn, meta);
+          if (await ensureCatalogMarketInManifest(conn, meta)) customAdded = true;
         }
         continue;
       }
@@ -512,7 +551,7 @@ async function pollOnce(conn, lookup, state, cursor) {
       if (!meta || !wallet) continue;
 
       if (meta.tcgplayerId) {
-        await ensureCatalogMarketInManifest(conn, meta);
+        if (await ensureCatalogMarketInManifest(conn, meta)) customAdded = true;
       }
 
       const ts = tx.blockTime || Math.floor(Date.now() / 1000);
