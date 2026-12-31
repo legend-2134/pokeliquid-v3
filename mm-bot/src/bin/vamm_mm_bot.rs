@@ -112,10 +112,6 @@ fn main() {
 
     let rpc = RpcClient::new(rpc_url);
     let bot = load_keypair_file(&bot_path).expect("load bot");
-    let markets: Vec<VammFlagshipMarket> =
-        serde_json::from_str(&std::fs::read_to_string(&manifest_path).expect("read manifest"))
-            .expect("parse manifest");
-
     let (vault_pda, vault_auth, vault_usdc, share_mint) =
         derive_vault_pdas(&vault_prog, &vamm_prog, &usdc_mint, 0);
 
@@ -165,15 +161,30 @@ fn main() {
         }
     }
 
-    println!(
-        "[vamm-mm-bot] watching {} vAMM markets for vault={} (poll={}s, arb={}bps)",
-        markets.len(),
-        vault_pda,
-        poll_secs,
-        arb_threshold_bps
-    );
+    let mut last_count = 0usize;
 
     loop {
+        // Reload manifest each poll so newly spun-up markets immediately receive Vault #0 curve arb!
+        let markets: Vec<VammFlagshipMarket> = match std::fs::read_to_string(&manifest_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+        {
+            Some(m) => m,
+            None => {
+                thread::sleep(Duration::from_secs(poll_secs));
+                continue;
+            }
+        };
+        if markets.len() != last_count {
+            println!(
+                "[vamm-mm-bot] watching {} vAMM markets for vault={} (poll={}s, arb={}bps)",
+                markets.len(),
+                vault_pda,
+                poll_secs,
+                arb_threshold_bps
+            );
+            last_count = markets.len();
+        }
         let Ok(Some(vb)) = rpc.get_account_data(&vault_pda) else {
             thread::sleep(Duration::from_secs(poll_secs));
             continue;
@@ -257,7 +268,8 @@ fn main() {
         }
 
         // 2. Scan markets for >= arb_threshold_bps curve skew to arb back to oracle fair value
-        if free_usdc >= 5_000_000 && active_n < 12 {
+        // Cap at 9 simultaneous active slots so legacy tx size stays <= 1,232 bytes (10 base + 18 remaining accounts).
+        if free_usdc >= 5_000_000 && active_n < 9 {
             for m in &markets {
                 thread::sleep(Duration::from_millis(800));
                 let mkt_pk = Address::from_str(&m.vamm_market_pda).unwrap();

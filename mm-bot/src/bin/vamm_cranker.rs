@@ -54,12 +54,34 @@ fn fetch_tcgplayer_micro_usd(product_id: u64, printing: &str) -> Result<u64, Str
         .into_json()
         .map_err(|e| format!("json: {e}"))?;
     let arr = resp.as_array().ok_or("expected array")?;
-    for row in arr {
-        if row["printingType"].as_str() == Some(printing) {
-            if let Some(p) = row["marketPrice"].as_f64() {
-                if p > 0.0 {
-                    return Ok((p * 1_000_000.0).round() as u64);
+    // Exact match first (unless "Auto")
+    if printing != "Auto" {
+        for row in arr {
+            if row["printingType"].as_str() == Some(printing) {
+                if let Some(p) = row["marketPrice"].as_f64() {
+                    if p > 0.0 {
+                        return Ok((p * 1_000_000.0).round() as u64);
+                    }
                 }
+            }
+        }
+    }
+    // Fallback priority: Foil -> Holofoil -> Normal -> any positive marketPrice
+    for pref in ["Foil", "Holofoil", "Normal", "1st Edition Holofoil", "Unlimited Holofoil"] {
+        for row in arr {
+            if row["printingType"].as_str() == Some(pref) {
+                if let Some(p) = row["marketPrice"].as_f64() {
+                    if p > 0.0 {
+                        return Ok((p * 1_000_000.0).round() as u64);
+                    }
+                }
+            }
+        }
+    }
+    for row in arr {
+        if let Some(p) = row["marketPrice"].as_f64() {
+            if p > 0.0 {
+                return Ok((p * 1_000_000.0).round() as u64);
             }
         }
     }
@@ -108,17 +130,32 @@ fn main() {
     let att_kp = load_keypair_file(&attestor_path).expect("load attestor");
     let att_sk = SigningKey::from_bytes(&att_kp.to_bytes()[0..32].try_into().unwrap());
 
-    let markets: Vec<VammFlagshipMarket> =
-        serde_json::from_str(&std::fs::read_to_string(&manifest_path).expect("read manifest"))
-            .expect("parse manifest");
-
-    println!(
-        "[vamm-cranker] loaded {} flagship markets (sweep={}s)",
-        markets.len(),
-        sweep_secs
-    );
+    let mut last_count = 0usize;
 
     loop {
+        // Reload manifest every sweep so newly auto-discovered / user-spun-up markets are cranked automatically!
+        let markets: Vec<VammFlagshipMarket> = match std::fs::read_to_string(&manifest_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+        {
+            Some(m) => m,
+            None => {
+                eprintln!("[vamm-cranker] manifest reload err, retrying");
+                if once {
+                    break;
+                }
+                thread::sleep(Duration::from_secs(30));
+                continue;
+            }
+        };
+        if markets.len() != last_count {
+            println!(
+                "[vamm-cranker] tracking {} live vAMM markets (sweep={}s)",
+                markets.len(),
+                sweep_secs
+            );
+            last_count = markets.len();
+        }
         // 1. Collect unique TCGplayer products and fetch once sequentially (>= 1.5s spacing)
         let mut unique: Vec<(u64, String)> = Vec::new();
         for m in &markets {
