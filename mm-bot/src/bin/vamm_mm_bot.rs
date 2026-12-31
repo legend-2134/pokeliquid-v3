@@ -1,30 +1,47 @@
-//! Pokeliquid v3.5 — Open vAMM MM Vault Bot (`vamm_mm_bot`).
+//! Pokeliquid v3.6 — Hardened Open vAMM MM Vault Bot (`vamm_mm_bot`).
 //!
-//! Operates the non-custodial `pl-mm-vault` v2 (`PLVMVT01`) across all 10 flagship `pl-vamm` markets:
-//!   - `--init`: initializes vAMM Open MM Vault #0 + funds 0-byte `vault_auth` with 0.015 SOL
-//!     for recyclable `Position` PDA rent.
-//!   - Continuous loop (low-RPC, default 45s poll):
-//!     1. Closes active Vault #0 positions when profitable (>= +25 bps) or curve reverts to fair value.
-//!     2. Arbs any `pl-vamm` curve skewed >= 50 bps from live `pl-oracle` fair value via
-//!        `Tag 3 ArbOpenPosition` (respecting on-chain 25% per-market & 20% instant-reserve caps).
+//! Operates the hardened non-custodial `pl-mm-vault` v3.6 (`PLVMVT01`) strictly on approved
+//! flagship markets in `vamm-flagship-mainnet.json` (never auto-MMs unreviewed community markets):
+//!
+//! Hardening rails (v3.6):
+//! 1. **Live TCGplayer double-check before EVERY `ArbOpenPosition`:** fetches fresh TCGplayer
+//!    `pricepoints` and requires BOTH `pl-oracle` EWMA AND fresh TCGplayer spot to agree on
+//!    direction with skew >= `arb_threshold_bps` (default 100 bps, covering 0.30% round-trip fee).
+//! 2. **Exact half-peg sizing (never blind `free_usdc / 5`):** computes exact `dy` to move vAMM
+//!    mark halfway back to fair value, hard-capped at `<= 5%` of Vault NAV per market, strictly 1x
+//!    unleveraged (`notional == collateral`), max 6 simultaneous active slots.
+//! 3. **Oracle staleness guard:** skips any market whose oracle is older than `2500` slots (~16m).
+//! 4. **Dead-slot auto-pruner:** if a tracked `pos_pda` was liquidated (`None` / empty), calls
+//!    `Tag 4 ArbClosePosition` immediately to prune it.
+//! 5. **Per-position `-4%` stop-loss:** closes any active position whose live close equity drops
+//!    below 96% of entry collateral.
+//! 6. **Hourly `-5%` Vault NAV emergency circuit breaker:** tracks rolling 1h high-water NAV; if
+//!    NAV drops > 5% below high-water mark, unwinds ALL active positions and halts new opens.
 
 use pokeliquid_mm_bot::rpc::{load_keypair_file, RpcClient};
 use pokeliquid_mm_bot::wire::{decode_oracle, ix_set_compute_unit_price, SYSTEM_PROG, TOKEN_PROG};
 use serde::Deserialize;
+use serde_json::Value;
 use solana_address::Address;
 use solana_instruction::{AccountMeta, Instruction};
 use solana_signer::Signer;
 use std::env;
 use std::str::FromStr;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const SIDE_LONG: u8 = 0;
 const SIDE_SHORT: u8 = 1;
+const MAX_BOT_ACTIVE_SLOTS: usize = 6; // 10 base + 18 triple accounts = 28 <= legacy tx limit
+const MAX_ORACLE_AGE_SLOTS: u64 = 2500; // ~16 min max oracle staleness for opening new arbs
+const MAX_MKT_ALLOC_BPS: u128 = 500; // 5% of Vault NAV hard cap per arb position
+const STOP_LOSS_BPS: u128 = 400; // -4% per-position stop-loss
+const CIRCUIT_BREAKER_DRAWDOWN_BPS: u128 = 500; // -5% hourly NAV drop -> unwind all & halt
 
 #[derive(Debug, Clone, Deserialize)]
 struct VammFlagshipMarket {
     symbol: String,
+    tcgplayer_ids: Vec<(u64, String)>,
     oracle_pda: String,
     vamm_market_pda: String,
     vamm_vault_usdc: String,
@@ -36,6 +53,10 @@ fn r_u64(d: &[u8], o: usize) -> u64 {
 
 fn r_u128(d: &[u8], o: usize) -> u128 {
     u128::from_le_bytes(d[o..o + 16].try_into().unwrap())
+}
+
+fn r_i128(d: &[u8], o: usize) -> i128 {
+    i128::from_le_bytes(d[o..o + 16].try_into().unwrap())
 }
 
 fn r_addr(d: &[u8], o: usize) -> Address {
@@ -68,13 +89,170 @@ fn derive_vault_pdas(
 
 fn ix_system_transfer(from: Address, to: Address, lamports: u64) -> Instruction {
     let mut d = Vec::with_capacity(12);
-    d.extend_from_slice(&2u32.to_le_bytes()); // SystemInstruction::Transfer
+    d.extend_from_slice(&2u32.to_le_bytes());
     d.extend_from_slice(&lamports.to_le_bytes());
     Instruction {
         program_id: SYSTEM_PROG,
         accounts: vec![AccountMeta::new(from, true), AccountMeta::new(to, false)],
         data: d,
     }
+}
+
+fn fetch_tcgplayer_micro_usd(product_id: u64, printing: &str) -> Result<u64, String> {
+    let url = format!("https://mpapi.tcgplayer.com/v2/product/{product_id}/pricepoints");
+    let resp: Value = ureq::get(&url)
+        .set("user-agent", "pokeliquid-v36-mmbot/0.3")
+        .call()
+        .map_err(|e| format!("http: {e}"))?
+        .into_json()
+        .map_err(|e| format!("json: {e}"))?;
+    let arr = resp.as_array().ok_or("expected array")?;
+    if printing != "Auto" {
+        for row in arr {
+            if row["printingType"].as_str() == Some(printing) {
+                if let Some(p) = row["marketPrice"].as_f64() {
+                    if p > 0.0 {
+                        return Ok((p * 1_000_000.0).round() as u64);
+                    }
+                }
+            }
+        }
+    }
+    for pref in ["Foil", "Holofoil", "Normal", "1st Edition Holofoil", "Unlimited Holofoil"] {
+        for row in arr {
+            if row["printingType"].as_str() == Some(pref) {
+                if let Some(p) = row["marketPrice"].as_f64() {
+                    if p > 0.0 {
+                        return Ok((p * 1_000_000.0).round() as u64);
+                    }
+                }
+            }
+        }
+    }
+    for row in arr {
+        if let Some(p) = row["marketPrice"].as_f64() {
+            if p > 0.0 {
+                return Ok((p * 1_000_000.0).round() as u64);
+            }
+        }
+    }
+    Err(format!("no price for {product_id} {printing}"))
+}
+
+fn fetch_live_fair_price(ids: &[(u64, String)]) -> Result<u64, String> {
+    if ids.is_empty() {
+        return Err("empty tcgplayer_ids".into());
+    }
+    let mut prices = Vec::with_capacity(ids.len());
+    for (i, (pid, pr)) in ids.iter().enumerate() {
+        if i > 0 {
+            thread::sleep(Duration::from_millis(1100));
+        }
+        prices.push(fetch_tcgplayer_micro_usd(*pid, pr)?);
+    }
+    prices.sort_unstable();
+    let slice = if prices.len() >= 4 {
+        &prices[1..prices.len() - 1]
+    } else {
+        &prices[..]
+    };
+    let sum: u128 = slice.iter().map(|&p| p as u128).sum();
+    Ok((sum / slice.len() as u128) as u64)
+}
+
+/// Exact close-on-curve equity of a `pl-vamm` Position (matches on-chain `mark_position_equity`).
+fn calc_mark_equity(mb: &[u8], pb: &[u8]) -> u64 {
+    let x = r_u128(mb, 184);
+    let y = r_u128(mb, 200);
+    let fee_bps = r_u64(mb, 152) as u128;
+    let dx = r_u64(pb, 80) as u128;
+    let entry_notional = r_u64(pb, 88) as i128;
+    let collateral = r_u64(pb, 96) as i128;
+    let entry_funding = r_i128(pb, 104);
+    let side = pb[120];
+    if x == 0 || y == 0 || dx == 0 {
+        return 0;
+    }
+    let k = x * y;
+    let close_notional = if side == SIDE_LONG {
+        let x_new = x + dx;
+        let y_new = (k + x_new - 1) / x_new;
+        y.saturating_sub(y_new)
+    } else {
+        if dx >= x {
+            return 0;
+        }
+        let x_new = x - dx;
+        let y_new = (k + x_new - 1) / x_new;
+        y_new.saturating_sub(y)
+    };
+    let curve_pnl = if side == SIDE_LONG {
+        close_notional as i128 - entry_notional
+    } else {
+        entry_notional - close_notional as i128
+    };
+    let cum_now = if side == SIDE_LONG {
+        r_i128(mb, 232)
+    } else {
+        r_i128(mb, 248)
+    };
+    let funding_owed = ((cum_now - entry_funding) * (dx as i128)) / 1_000_000_000_000i128;
+    let fee = ((close_notional * fee_bps + 9999) / 10_000) as i128;
+    let eq = collateral + curve_pnl - funding_owed - fee;
+    if eq > 0 { eq as u64 } else { 0 }
+}
+
+/// Computes exact quote size `dy` (micro-USDC) to push vAMM mark halfway back from `mark` to `fair`.
+/// On `x * y = k`, `P = y/x`, so moving from `P` to `P_mid` shifts `y` by `|y * (sqrt(P_mid / P) - 1)|`.
+fn compute_half_peg_quote(y: u128, mark: u128, fair: u128) -> u64 {
+    if mark == 0 || fair == 0 || y == 0 {
+        return 0;
+    }
+    let p_mid = (mark as f64 + fair as f64) * 0.5;
+    let ratio = (p_mid / mark as f64).sqrt();
+    let dy = (y as f64 * (ratio - 1.0).abs()).floor();
+    if !dy.is_finite() || dy <= 0.0 {
+        0
+    } else {
+        dy as u64
+    }
+}
+
+fn close_slot(
+    rpc: &RpcClient,
+    bot: &solana_keypair::Keypair,
+    vault_prog: Address,
+    vamm_prog: Address,
+    vault_pda: Address,
+    vault_auth: Address,
+    vault_usdc: Address,
+    mkt_pk: Address,
+    pos_pk: Address,
+    mv_pk: Address,
+    idx: usize,
+) -> Result<String, String> {
+    rpc.send_and_confirm(
+        bot,
+        &[bot],
+        &[
+            ix_set_compute_unit_price(25_000),
+            Instruction {
+                program_id: vault_prog,
+                accounts: vec![
+                    AccountMeta::new_readonly(bot.pubkey(), true),
+                    AccountMeta::new(vault_pda, false),
+                    AccountMeta::new(vault_auth, false),
+                    AccountMeta::new(vault_usdc, false),
+                    AccountMeta::new(mkt_pk, false),
+                    AccountMeta::new(pos_pk, false),
+                    AccountMeta::new(mv_pk, false),
+                    AccountMeta::new_readonly(vamm_prog, false),
+                    AccountMeta::new_readonly(TOKEN_PROG, false),
+                ],
+                data: vec![4u8, idx as u8],
+            },
+        ],
+    )
 }
 
 fn main() {
@@ -86,7 +264,7 @@ fn main() {
         .unwrap_or_else(|| "/home/qwen/.config/pokeliquid-v3/deployer.json".to_string());
     let vault_prog = Address::from_str(
         &arg_val(&args, "--vault-program")
-            .unwrap_or_else(|| "FkJodVZudvfkG4Ay9GGd7rguG1G1X3J5McainCt6cji3".to_string()),
+            .expect("--vault-program is required"),
     )
     .unwrap();
     let vamm_prog = Address::from_str(
@@ -106,7 +284,7 @@ fn main() {
         .unwrap_or(45);
     let arb_threshold_bps: u64 = arg_val(&args, "--arb-bps")
         .map(|s| s.parse().unwrap())
-        .unwrap_or(50);
+        .unwrap_or(100); // 1.00% minimum skew (strictly covers 0.30% round-trip fee + real edge)
     let init_mode = has_flag(&args, "--init");
     let once = has_flag(&args, "--once");
 
@@ -122,7 +300,7 @@ fn main() {
             d.extend_from_slice(bot.pubkey().as_ref());
             d.push(0u8); // vault_id = 0
             d.extend_from_slice(&1_000_000u64.to_le_bytes()); // $1 min first
-            d.extend_from_slice(&2500u64.to_le_bytes()); // 25% max/market
+            d.extend_from_slice(&2500u64.to_le_bytes()); // 25% on-chain max/market
             d.extend_from_slice(&2000u64.to_le_bytes()); // 20% instant reserve
             d.extend_from_slice(&4500u64.to_le_bytes()); // ~30m permissionless unwind timeout
             let sig = rpc
@@ -131,7 +309,7 @@ fn main() {
                     &[&bot],
                     &[
                         ix_set_compute_unit_price(25_000),
-                        ix_system_transfer(bot.pubkey(), vault_auth, 15_000_000), // 0.015 SOL recyclable rent
+                        ix_system_transfer(bot.pubkey(), vault_auth, 15_000_000),
                         Instruction {
                             program_id: vault_prog,
                             accounts: vec![
@@ -148,13 +326,13 @@ fn main() {
                         },
                     ],
                 )
-                .expect("InitVault v2 failed");
+                .expect("InitVault v3.6 failed");
             println!(
-                "[vamm-mm-bot] InitVault v2 vault={} auth={} usdc={} shares={} sig={}",
+                "[vamm-mm-bot] InitVault v3.6 vault={} auth={} usdc={} shares={} sig={}",
                 vault_pda, vault_auth, vault_usdc, share_mint, sig
             );
         } else {
-            println!("[vamm-mm-bot] Vault v2 already exists: {}", vault_pda);
+            println!("[vamm-mm-bot] Vault v3.6 already exists: {}", vault_pda);
         }
         if once {
             return;
@@ -162,9 +340,11 @@ fn main() {
     }
 
     let mut last_count = 0usize;
+    let mut high_water_nav: u64 = 0;
+    let mut high_water_ts = Instant::now();
+    let mut circuit_tripped = false;
 
     loop {
-        // Reload manifest each poll so newly spun-up markets immediately receive Vault #0 curve arb!
         let markets: Vec<VammFlagshipMarket> = match std::fs::read_to_string(&manifest_path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
@@ -177,7 +357,7 @@ fn main() {
         };
         if markets.len() != last_count {
             println!(
-                "[vamm-mm-bot] watching {} vAMM markets for vault={} (poll={}s, arb={}bps)",
+                "[vamm-mm-bot] v3.6 hardened watching {} flagship markets for vault={} (poll={}s, arb={}bps, max_alloc=5%, sl=-4%, cb=-5%/1h)",
                 markets.len(),
                 vault_pda,
                 poll_secs,
@@ -185,6 +365,7 @@ fn main() {
             );
             last_count = markets.len();
         }
+
         let Ok(Some(vb)) = rpc.get_account_data(&vault_pda) else {
             thread::sleep(Duration::from_secs(poll_secs));
             continue;
@@ -193,6 +374,10 @@ fn main() {
             thread::sleep(Duration::from_secs(poll_secs));
             continue;
         }
+        let Ok(now_slot) = rpc.get_slot() else {
+            thread::sleep(Duration::from_secs(poll_secs));
+            continue;
+        };
         let free_usdc = rpc
             .get_account_data(&vault_usdc)
             .ok()
@@ -200,66 +385,94 @@ fn main() {
             .map(|d| if d.len() >= 72 { r_u64(&d, 64) } else { 0 })
             .unwrap_or(0);
         let active_n = (vb[227] as usize).min(12);
-        let mut active_pairs: Vec<(Address, Address)> = Vec::with_capacity(active_n);
-        for i in 0..active_n {
-            let off = 240 + i * 64;
-            active_pairs.push((r_addr(&vb, off), r_addr(&vb, off + 32)));
-        }
         let next_pos_id = r_u64(&vb, 216);
 
-        // 1. Check active positions for take-profit / mean-reversion close
-        let mut closed_any = false;
-        for (idx, (mkt_pk, pos_pk)) in active_pairs.iter().enumerate() {
-            let Some(m) = markets.iter().find(|x| Address::from_str(&x.vamm_market_pda).ok() == Some(*mkt_pk)) else {
+        // Collect active (market, pos, oracle) triples & compute live Vault NAV
+        let mut active_triples: Vec<(Address, Address, Address)> = Vec::with_capacity(active_n);
+        let mut live_nav: u64 = free_usdc;
+        let mut closed_or_pruned = false;
+
+        for i in 0..active_n {
+            let off = 240 + i * 64;
+            let mkt_pk = r_addr(&vb, off);
+            let pos_pk = r_addr(&vb, off + 32);
+            let m_opt = markets
+                .iter()
+                .find(|x| Address::from_str(&x.vamm_market_pda).ok() == Some(mkt_pk));
+            let Ok(Some(mb)) = rpc.get_account_data(&mkt_pk) else {
                 continue;
             };
-            let (Ok(Some(mb)), Ok(Some(ob)), Ok(Some(pb))) = (
-                rpc.get_account_data(mkt_pk),
-                rpc.get_account_data(&Address::from_str(&m.oracle_pda).unwrap()),
-                rpc.get_account_data(pos_pk),
-            ) else {
+            if mb.len() != 352 {
                 continue;
-            };
-            let Some(ov) = decode_oracle(&ob) else { continue; };
-            let mark = (r_u128(&mb, 200) * 1_000_000) / r_u128(&mb, 184);
-            let side = pb[120];
-            // Close Short once mark <= oracle, or Long once mark >= oracle
-            let should_close = (side == SIDE_SHORT && mark <= ov.ewma as u128)
-                || (side == SIDE_LONG && mark >= ov.ewma as u128);
-            if should_close {
-                let mv_pk = Address::from_str(&m.vamm_vault_usdc).unwrap();
-                match rpc.send_and_confirm(
-                    &bot,
-                    &[&bot],
-                    &[
-                        ix_set_compute_unit_price(25_000),
-                        Instruction {
-                            program_id: vault_prog,
-                            accounts: vec![
-                                AccountMeta::new_readonly(bot.pubkey(), true),
-                                AccountMeta::new(vault_pda, false),
-                                AccountMeta::new(vault_auth, false),
-                                AccountMeta::new(vault_usdc, false),
-                                AccountMeta::new(*mkt_pk, false),
-                                AccountMeta::new(*pos_pk, false),
-                                AccountMeta::new(mv_pk, false),
-                                AccountMeta::new_readonly(vamm_prog, false),
-                                AccountMeta::new_readonly(TOKEN_PROG, false),
-                            ],
-                            data: vec![4u8, idx as u8],
-                        },
-                    ],
-                ) {
-                    Ok(sig) => {
-                        println!("[vamm-mm-bot] {} ArbClosePosition slot={} sig={}", m.symbol, idx, sig);
-                        closed_any = true;
+            }
+            let oracle_pk = r_addr(&mb, 40);
+            let mv_pk = r_addr(&mb, 104);
+            active_triples.push((mkt_pk, pos_pk, oracle_pk));
+
+            let pos_res = rpc.get_account_data(&pos_pk);
+            match pos_res {
+                Ok(None) => {
+                    // Liquidated/deleted PDA -> prune dead slot immediately!
+                    eprintln!("[vamm-mm-bot] ALERT: slot={} pos={} liquidated/deleted -> pruning immediately!", i, pos_pk);
+                    if let Ok(sig) = close_slot(&rpc, &bot, vault_prog, vamm_prog, vault_pda, vault_auth, vault_usdc, mkt_pk, pos_pk, mv_pk, i) {
+                        println!("[vamm-mm-bot] pruned dead slot={} sig={}", i, sig);
+                        closed_or_pruned = true;
                         break;
                     }
-                    Err(e) => eprintln!("[vamm-mm-bot] {} close err: {e}", m.symbol),
                 }
+                Ok(Some(pb)) if pb.len() == 144 => {
+                    let eq = calc_mark_equity(&mb, &pb);
+                    live_nav = live_nav.saturating_add(eq);
+                    let entry_collat = r_u64(&pb, 96);
+                    let side = pb[120];
+                    let mark = (r_u128(&mb, 200) * 1_000_000) / r_u128(&mb, 184);
+
+                    let oracle_ewma = rpc
+                        .get_account_data(&oracle_pk)
+                        .ok()
+                        .flatten()
+                        .and_then(|ob| decode_oracle(&ob))
+                        .map(|ov| ov.ewma as u128)
+                        .unwrap_or(0);
+
+                    let reverted = oracle_ewma > 0
+                        && ((side == SIDE_SHORT && mark <= oracle_ewma)
+                            || (side == SIDE_LONG && mark >= oracle_ewma));
+                    let stop_loss_hit = entry_collat > 0
+                        && (eq as u128) * 10_000 < (entry_collat as u128) * (10_000 - STOP_LOSS_BPS);
+
+                    if reverted || stop_loss_hit || circuit_tripped {
+                        let reason = if circuit_tripped {
+                            "CIRCUIT_BREAKER"
+                        } else if stop_loss_hit {
+                            "STOP_LOSS(-4%)"
+                        } else {
+                            "REVERT_PROFIT"
+                        };
+                        let sym = m_opt.map(|m| m.symbol.as_str()).unwrap_or("UNKNOWN");
+                        match close_slot(&rpc, &bot, vault_prog, vamm_prog, vault_pda, vault_auth, vault_usdc, mkt_pk, pos_pk, mv_pk, i) {
+                            Ok(sig) => {
+                                println!(
+                                    "[vamm-mm-bot] {} ArbClose slot={} reason={} eq=${:.2}/collat=${:.2} sig={}",
+                                    sym,
+                                    i,
+                                    reason,
+                                    eq as f64 / 1e6,
+                                    entry_collat as f64 / 1e6,
+                                    sig
+                                );
+                                closed_or_pruned = true;
+                                break;
+                            }
+                            Err(e) => eprintln!("[vamm-mm-bot] {} close err: {e}", sym),
+                        }
+                    }
+                }
+                _ => {}
             }
         }
-        if closed_any {
+
+        if closed_or_pruned {
             if once {
                 break;
             }
@@ -267,13 +480,43 @@ fn main() {
             continue;
         }
 
-        // 2. Scan markets for >= arb_threshold_bps curve skew to arb back to oracle fair value
-        // Cap at 9 simultaneous active slots so legacy tx size stays <= 1,232 bytes (10 base + 18 remaining accounts).
-        if free_usdc >= 5_000_000 && active_n < 9 {
+        // Update 1-hour rolling high-water NAV & check -5% emergency circuit breaker
+        if high_water_ts.elapsed() >= Duration::from_secs(3600) || high_water_nav == 0 {
+            high_water_nav = live_nav;
+            high_water_ts = Instant::now();
+        } else if live_nav > high_water_nav {
+            high_water_nav = live_nav;
+        } else if high_water_nav >= 50_000_000 // engage CB above $50 TVL so tiny $5 seed LP noise doesn't false-trip
+            && (live_nav as u128) * 10_000 < (high_water_nav as u128) * (10_000 - CIRCUIT_BREAKER_DRAWDOWN_BPS)
+        {
+            if !circuit_tripped {
+                eprintln!(
+                    "[vamm-mm-bot] EMERGENCY CIRCUIT BREAKER TRIPPED! NAV=${:.2} < 95% of 1h HWM=${:.2}. Unwinding all positions & halting opens!",
+                    live_nav as f64 / 1e6,
+                    high_water_nav as f64 / 1e6
+                );
+                circuit_tripped = true;
+            }
+        }
+
+        if circuit_tripped {
+            if once {
+                break;
+            }
+            thread::sleep(Duration::from_secs(poll_secs));
+            continue;
+        }
+
+        // 2. Scan flagship markets for >= arb_threshold_bps skew WITH live TCGplayer confirmation
+        if free_usdc >= 10_000_000
+            && active_n < MAX_BOT_ACTIVE_SLOTS
+            && active_triples.len() == active_n
+        {
+            let max_collat_nav = ((live_nav as u128) * MAX_MKT_ALLOC_BPS / 10_000) as u64;
             for m in &markets {
                 thread::sleep(Duration::from_millis(800));
                 let mkt_pk = Address::from_str(&m.vamm_market_pda).unwrap();
-                if active_pairs.iter().any(|(mp, _)| mp == &mkt_pk) {
+                if active_triples.iter().any(|(mp, _, _)| mp == &mkt_pk) {
                     continue;
                 }
                 let oracle_pk = Address::from_str(&m.oracle_pda).unwrap();
@@ -283,29 +526,78 @@ fn main() {
                 ) else {
                     continue;
                 };
+                if mb.len() != 352 {
+                    continue;
+                }
                 let Some(ov) = decode_oracle(&ob) else { continue; };
                 if ov.settled || ov.ewma == 0 {
                     continue;
                 }
-                let mark = (r_u128(&mb, 200) * 1_000_000) / r_u128(&mb, 184);
+                // Guard 1: Oracle must be fresh (< 2500 slots ~16 min)
+                let oracle_age = now_slot.saturating_sub(ov.last_obs_slot);
+                if oracle_age > MAX_ORACLE_AGE_SLOTS {
+                    continue;
+                }
+
+                let x = r_u128(&mb, 184);
+                let y = r_u128(&mb, 200);
+                if x == 0 || y == 0 {
+                    continue;
+                }
+                let mark = (y * 1_000_000) / x;
                 let oracle = ov.ewma as u128;
-                let diff = if mark >= oracle { mark - oracle } else { oracle - mark };
+                let diff = mark.abs_diff(oracle);
                 let skew_bps = (diff * 10_000 / oracle) as u64;
                 if skew_bps < arb_threshold_bps {
                     continue;
                 }
 
-                // Short if mark > oracle, Long if mark < oracle; deploy up to 20% of free USDC (1x conservative arb)
-                let side = if mark > oracle { SIDE_SHORT } else { SIDE_LONG };
-                let collat = (free_usdc / 5).max(1_000_000);
-                let notional = collat;
+                // Guard 2: LIVE TCGplayer double-check BEFORE opening to kill stale-oracle front-running!
+                let live_tcg = match fetch_live_fair_price(&m.tcgplayer_ids) {
+                    Ok(px) if px > 0 => px as u128,
+                    Ok(_) => continue,
+                    Err(e) => {
+                        eprintln!("[vamm-mm-bot] {} live tcgplayer check failed ({e}), skipping arb", m.symbol);
+                        continue;
+                    }
+                };
+                let side_oracle = if mark > oracle { SIDE_SHORT } else { SIDE_LONG };
+                let side_tcg = if mark > live_tcg { SIDE_SHORT } else { SIDE_LONG };
+                let tcg_skew_bps = (mark.abs_diff(live_tcg) * 10_000 / live_tcg) as u64;
+                if side_oracle != side_tcg || tcg_skew_bps < arb_threshold_bps {
+                    println!(
+                        "[vamm-mm-bot] {} SKIP stale-oracle trap! mark=${:.2} oracle=${:.2} ({}bps) live_tcg=${:.2} ({}bps)",
+                        m.symbol,
+                        mark as f64 / 1e6,
+                        oracle as f64 / 1e6,
+                        skew_bps,
+                        live_tcg as f64 / 1e6,
+                        tcg_skew_bps
+                    );
+                    continue;
+                }
+
+                // Conservative fair value closer to mark so we never overshoot either oracle or live TCGplayer
+                let fair_conservative = if side_oracle == SIDE_SHORT {
+                    oracle.max(live_tcg)
+                } else {
+                    oracle.min(live_tcg)
+                };
+                let half_peg_dy = compute_half_peg_quote(y, mark, fair_conservative);
+                let max_free_keep = free_usdc.saturating_sub((live_nav / 5).max(2_000_000));
+                let collat = half_peg_dy.min(max_collat_nav).min(max_free_keep);
+                if collat < 1_000_000 {
+                    continue;
+                }
+                let notional = collat; // Strict 1x unleveraged arb!
+
                 let (new_pos, _) = Address::find_program_address(
                     &[b"pl_vamm_pos", mkt_pk.as_ref(), vault_auth.as_ref(), &next_pos_id.to_le_bytes()],
                     &vamm_prog,
                 );
                 let mv_pk = Address::from_str(&m.vamm_vault_usdc).unwrap();
 
-                let mut d = vec![3u8, side];
+                let mut d = vec![3u8, side_oracle];
                 d.extend_from_slice(&collat.to_le_bytes());
                 d.extend_from_slice(&notional.to_le_bytes());
 
@@ -321,9 +613,10 @@ fn main() {
                     AccountMeta::new_readonly(SYSTEM_PROG, false),
                     AccountMeta::new_readonly(TOKEN_PROG, false),
                 ];
-                for (am, ap) in &active_pairs {
+                for (am, ap, ao) in &active_triples {
                     accts.push(AccountMeta::new_readonly(*am, false));
                     accts.push(AccountMeta::new_readonly(*ap, false));
+                    accts.push(AccountMeta::new_readonly(*ao, false));
                 }
 
                 match rpc.send_and_confirm(
@@ -336,11 +629,13 @@ fn main() {
                 ) {
                     Ok(sig) => {
                         println!(
-                            "[vamm-mm-bot] {} ArbOpen side={} skew={}bps collat=${:.2} sig={}",
+                            "[vamm-mm-bot] {} ArbOpen side={} oracle_skew={}bps tcg_skew={}bps collat=${:.2} (half-peg=${:.2}) sig={}",
                             m.symbol,
-                            side,
+                            side_oracle,
                             skew_bps,
+                            tcg_skew_bps,
                             collat as f64 / 1e6,
+                            half_peg_dy as f64 / 1e6,
                             sig
                         );
                         break;

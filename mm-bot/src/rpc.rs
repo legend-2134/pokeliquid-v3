@@ -85,6 +85,40 @@ impl RpcClient {
         Ok(u64::from_le_bytes(data[64..72].try_into().unwrap()))
     }
 
+    /// Lists all active `PLVPOS01` vAMM Position PDAs (`dataSize == 144`).
+    pub fn get_vamm_positions(
+        &self,
+        vamm_prog: &Address,
+    ) -> Result<Vec<(Address, Vec<u8>)>, String> {
+        let disc_b58 = bs58::encode(b"PLVPOS01").into_string();
+        let res = self.call(
+            "getProgramAccounts",
+            json!([
+                vamm_prog.to_string(),
+                {
+                    "encoding": "base64",
+                    "commitment": "confirmed",
+                    "filters": [
+                        { "dataSize": 144 },
+                        { "memcmp": { "offset": 0, "bytes": disc_b58 } }
+                    ]
+                }
+            ]),
+        )?;
+        let arr = res.as_array().ok_or_else(|| "expected array".to_string())?;
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let pk_s = item["pubkey"].as_str().ok_or("missing pubkey")?;
+            let pk = Address::from_str(pk_s).map_err(|e| format!("bad pubkey: {e}"))?;
+            let b64 = item["account"]["data"][0]
+                .as_str()
+                .ok_or("missing account data")?;
+            let bytes = B64.decode(b64).map_err(|e| format!("b64: {e}"))?;
+            out.push((pk, bytes));
+        }
+        Ok(out)
+    }
+
     /// Lists all active `PLCMIT01` commit PDAs belonging to `pool`.
     pub fn get_pool_commits(
         &self,
