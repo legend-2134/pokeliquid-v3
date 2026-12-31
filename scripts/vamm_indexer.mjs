@@ -31,6 +31,7 @@ const USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 const STATE_DIR = "/home/qwen/.local/share/pokeliquid-v3";
 const TRADES_FILE = `${STATE_DIR}/vamm-trades.json`;
 const CUSTOM_FILE = `${STATE_DIR}/custom-markets.json`;
+const COMMUNITY_CRANKER_FILE = `${STATE_DIR}/community-cranker.json`;
 const CURSOR_FILE = `${STATE_DIR}/vamm-indexer-cursor.json`;
 const MANIFEST_FILE = "/home/qwen/.config/pokeliquid-v3/vamm-flagship-mainnet.json";
 const POLL_INTERVAL_MS = Number(process.env.VAMM_INDEXER_POLL_MS || "60000");
@@ -96,10 +97,32 @@ function loadManifest() {
   }
 }
 
-function saveManifest(list) {
-  const tmp = `${MANIFEST_FILE}.tmp`;
+function loadCommunityCranker() {
+  try {
+    return JSON.parse(fs.readFileSync(COMMUNITY_CRANKER_FILE, "utf8"));
+  } catch {
+    return [];
+  }
+}
+
+function saveCommunityCranker(list) {
+  fs.mkdirSync(STATE_DIR, { recursive: true });
+  const tmp = `${COMMUNITY_CRANKER_FILE}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(list, null, 2));
-  fs.renameSync(tmp, MANIFEST_FILE);
+  fs.renameSync(tmp, COMMUNITY_CRANKER_FILE);
+}
+
+// IMPORTANT: Community spun-up markets NEVER auto-enroll into `vamm-flagship-mainnet.json` (which Vault #0 MM bot arbs).
+// They only enter `community-cranker.json` (oracle + funding cranker) and stay pending 3-5d manual MM approval!
+function appendToCommunityCrankerIfNew(entry) {
+  const flagship = loadManifest();
+  if (flagship.some((x) => x.vamm_market_pda === entry.vamm_market_pda)) return false;
+  const list = loadCommunityCranker();
+  if (list.some((x) => x.vamm_market_pda === entry.vamm_market_pda)) return false;
+  list.push({ ...entry, mm_status: "pending_approval", discovered_at: Math.floor(Date.now() / 1000) });
+  saveCommunityCranker(list);
+  console.log(`[vamm-indexer] AUTO-DISCOVERED community market (oracle-only, MM pending 3-5d approval): ${entry.symbol} (${entry.vamm_market_pda})`);
+  return true;
 }
 
 function loadCustomMarkets() {
@@ -253,15 +276,6 @@ async function verifyOracleAttestor(conn, oraclePda) {
   }
 }
 
-function appendToManifestIfNew(entry) {
-  const list = loadManifest();
-  if (list.some((x) => x.vamm_market_pda === entry.vamm_market_pda)) return false;
-  list.push(entry);
-  saveManifest(list);
-  console.log(`[vamm-indexer] AUTO-DISCOVERED market -> manifest: ${entry.symbol} (${entry.vamm_market_pda}, tcg#${entry.tcgplayer_ids?.[0]?.[0]})`);
-  return true;
-}
-
 async function registerCustomTcgMarket(conn, lookup, productId, explicitTitle) {
   const id = `TCG-${productId}`;
   const midHash = crypto.createHash("sha256").update(`pokeliquid:v35:tcg:${productId}`).digest();
@@ -317,7 +331,7 @@ async function registerCustomTcgMarket(conn, lookup, productId, explicitTitle) {
     marketIdHex: midHash.toString("hex"),
   });
 
-  appendToManifestIfNew({
+  appendToCommunityCrankerIfNew({
     symbol: id,
     name: title,
     category: meta.isSealed ? "sealed" : "single",
@@ -340,22 +354,25 @@ async function ensureCatalogMarketInManifest(conn, meta) {
   let changed = false;
 
   const list = loadManifest();
-  const isFlagship = list.slice(0, 25).some((x) => x.vamm_market_pda === meta.vammMarketPda);
-  if (!list.some((x) => x.vamm_market_pda === meta.vammMarketPda)) {
-    appendToManifestIfNew({
-      symbol: meta.pam.slice(0, 16),
-      name: meta.name || meta.marketId,
-      category: meta.category || "single",
-      market_id_hex: meta.marketIdHex,
-      tcgplayer_ids: [[Number(meta.tcgplayerId), "Auto"]],
-      oracle_pda: meta.oraclePda,
-      vamm_market_pda: meta.vammMarketPda,
-      vamm_vault_usdc: meta.vammVaultUsdc,
-      init_quote_depth_usdc: meta.category === "index" ? 50000 : meta.category === "sealed" ? 25000 : 10000,
-      max_leverage: meta.category === "single" ? 3 : 5,
-      max_funding_bps_hr: 2,
-    });
-    changed = true;
+  const isFlagship = list.some((x) => x.vamm_market_pda === meta.vammMarketPda);
+  if (!isFlagship) {
+    if (
+      appendToCommunityCrankerIfNew({
+        symbol: meta.pam.slice(0, 16),
+        name: meta.name || meta.marketId,
+        category: meta.category || "single",
+        market_id_hex: meta.marketIdHex,
+        tcgplayer_ids: [[Number(meta.tcgplayerId), "Auto"]],
+        oracle_pda: meta.oraclePda,
+        vamm_market_pda: meta.vammMarketPda,
+        vamm_vault_usdc: meta.vammVaultUsdc,
+        init_quote_depth_usdc: meta.category === "index" ? 50000 : meta.category === "sealed" ? 25000 : 10000,
+        max_leverage: meta.category === "single" ? 3 : 5,
+        max_funding_bps_hr: 2,
+      })
+    ) {
+      changed = true;
+    }
   }
 
   // Also publish every non-flagship spun-up market to custom-markets.json so it shows live in the Card Shop!

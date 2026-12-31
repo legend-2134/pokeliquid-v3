@@ -120,6 +120,7 @@ fn main() {
     .unwrap();
     let manifest_path = arg_val(&args, "--manifest")
         .unwrap_or_else(|| "/home/qwen/.config/pokeliquid-v3/vamm-flagship-mainnet.json".to_string());
+    let extra_manifest_path = arg_val(&args, "--extra-manifest");
     let sweep_secs: u64 = arg_val(&args, "--sweep-secs")
         .map(|s| s.parse().unwrap())
         .unwrap_or(900); // 15 minutes
@@ -133,8 +134,8 @@ fn main() {
     let mut last_count = 0usize;
 
     loop {
-        // Reload manifest every sweep so newly auto-discovered / user-spun-up markets are cranked automatically!
-        let markets: Vec<VammFlagshipMarket> = match std::fs::read_to_string(&manifest_path)
+        // Reload flagship + optional community oracle manifest every sweep (Vault #0 MM bot only reads flagship!).
+        let mut markets: Vec<VammFlagshipMarket> = match std::fs::read_to_string(&manifest_path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
         {
@@ -148,6 +149,18 @@ fn main() {
                 continue;
             }
         };
+        if let Some(ref ep) = extra_manifest_path {
+            if let Some(extra) = std::fs::read_to_string(ep)
+                .ok()
+                .and_then(|s| serde_json::from_str::<Vec<VammFlagshipMarket>>(&s).ok())
+            {
+                for em in extra {
+                    if !markets.iter().any(|x| x.vamm_market_pda == em.vamm_market_pda) {
+                        markets.push(em);
+                    }
+                }
+            }
+        }
         if markets.len() != last_count {
             println!(
                 "[vamm-cranker] tracking {} live vAMM markets (sweep={}s)",
