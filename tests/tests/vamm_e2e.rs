@@ -384,42 +384,22 @@ fn vamm_full_e2e_and_wash_trade_defense() {
     );
     assert!(att_after < att_before, "wash-trade attacker MUST lose money!");
 
-    // 5. ZERO-SLIPPAGE 2-SECOND JIT WHALE MATCH ($20,000 Long vs MM Short — NO OI CAP, 0 CURVE MOVE!)
-    let (x_before_jit, y_before_jit) = {
-        let md = &svm.get_account(&mkt_pda).unwrap().data;
-        (r_u128(md, 184), r_u128(md, 200))
-    };
-    let (jit_pda, _) = Address::find_program_address(
-        &[b"pl_vamm_jit", mkt_pda.as_ref(), whale.pubkey().as_ref(), &77u64.to_le_bytes()],
-        &VAMM_PROG_ID,
-    );
-    {
-        let mut d = vec![7u8, SIDE_LONG];
-        d.extend_from_slice(&77u64.to_le_bytes()); // order_id
-        d.extend_from_slice(&10_000_000_000u64.to_le_bytes()); // $10,000 margin (2x)
-        d.extend_from_slice(&20_000_000_000u64.to_le_bytes()); // $20,000 notional (4x larger than vAMM tx cap!)
-        d.extend_from_slice(&302_000_000u64.to_le_bytes()); // limit $302.00
-        d.push(10u8); // 10-slot (~4s) TTL
-        send_ok(
+    // 5. v3.6 Hardening: legacy Tags 6 (ReanchorDepth), 7 (PlaceJitOrder), 8 (FillJitOrder) MUST reject with ERR_UNKNOWN_TAG (9014)!
+    for removed_tag in [6u8, 7u8, 8u8] {
+        let e = send_err(
             &mut svm,
-            &whale,
-            &[&whale],
+            &attacker,
+            &[&attacker],
             &[Instruction {
                 program_id: VAMM_PROG_ID,
-                accounts: vec![
-                    AccountMeta::new(whale.pubkey(), true),
-                    AccountMeta::new(mkt_pda, false),
-                    AccountMeta::new(whale_usdc, false),
-                    AccountMeta::new(vault_usdc, false),
-                    AccountMeta::new(jit_pda, false),
-                    AccountMeta::new_readonly(SYSTEM_PROG, false),
-                    AccountMeta::new_readonly(TOKEN_PROG, false),
-                ],
-                data: d,
+                accounts: vec![AccountMeta::new(mkt_pda, false)],
+                data: vec![removed_tag, 0, 1, 0, 0, 0, 0, 0, 0],
             }],
         );
+        assert!(format!("{e:?}").contains("Custom(9014)"), "tag {removed_tag} must reject with ERR_UNKNOWN_TAG (9014), got {e:?}");
     }
 
+    // Open matched Long (whale) and Short (mm) on the constant-product curve to verify capped zero-sum funding!
     let (whale_pos, _) = Address::find_program_address(
         &[b"pl_vamm_pos", mkt_pda.as_ref(), whale.pubkey().as_ref(), &101u64.to_le_bytes()],
         &VAMM_PROG_ID,
@@ -429,40 +409,40 @@ fn vamm_full_e2e_and_wash_trade_defense() {
         &VAMM_PROG_ID,
     );
     {
-        let mut d = vec![8u8, 0u8]; // mode=0 Fill
-        d.extend_from_slice(&101u64.to_le_bytes()); // taker_pos_id
-        d.extend_from_slice(&201u64.to_le_bytes()); // maker_pos_id
-        d.extend_from_slice(&301_000_000u64.to_le_bytes()); // exec_price $301.00 <= $302.00 limit
-        d.extend_from_slice(&10_000_000_000u64.to_le_bytes()); // MM $10,000 collateral
-        send_ok(
-            &mut svm,
-            &mm,
-            &[&mm],
-            &[Instruction {
-                program_id: VAMM_PROG_ID,
-                accounts: vec![
-                    AccountMeta::new(mm.pubkey(), true),
-                    AccountMeta::new(mkt_pda, false),
-                    AccountMeta::new(jit_pda, false),
-                    AccountMeta::new(whale.pubkey(), false),
-                    AccountMeta::new(mm_usdc, false),
-                    AccountMeta::new(vault_usdc, false),
-                    AccountMeta::new(whale_pos, false),
-                    AccountMeta::new(mm_pos, false),
-                    AccountMeta::new_readonly(SYSTEM_PROG, false),
-                    AccountMeta::new_readonly(TOKEN_PROG, false),
-                ],
-                data: d,
-            }],
-        );
-    }
-    {
-        let md = &svm.get_account(&mkt_pda).unwrap().data;
-        assert_eq!(r_u128(md, 184), x_before_jit, "V7: JIT match MUST NOT move X");
-        assert_eq!(r_u128(md, 200), y_before_jit, "V7: JIT match MUST NOT move Y");
-        let loi = r_u64(md, 216);
-        let soi = r_u64(md, 224);
-        assert!(loi > 66_000_000 && loi == soi, "both sides matched equally ($20k @ $301)");
+        let mut d = vec![2u8, SIDE_LONG];
+        d.extend_from_slice(&101u64.to_le_bytes());
+        d.extend_from_slice(&500_000_000u64.to_le_bytes());
+        d.extend_from_slice(&1_000_000_000u64.to_le_bytes());
+        send_ok(&mut svm, &whale, &[&whale], &[Instruction {
+            program_id: VAMM_PROG_ID,
+            accounts: vec![
+                AccountMeta::new(whale.pubkey(), true),
+                AccountMeta::new(mkt_pda, false),
+                AccountMeta::new(whale_usdc, false),
+                AccountMeta::new(vault_usdc, false),
+                AccountMeta::new(whale_pos, false),
+                AccountMeta::new_readonly(SYSTEM_PROG, false),
+                AccountMeta::new_readonly(TOKEN_PROG, false),
+            ],
+            data: d,
+        }]);
+        let mut ds = vec![2u8, SIDE_SHORT];
+        ds.extend_from_slice(&201u64.to_le_bytes());
+        ds.extend_from_slice(&500_000_000u64.to_le_bytes());
+        ds.extend_from_slice(&1_000_000_000u64.to_le_bytes());
+        send_ok(&mut svm, &mm, &[&mm], &[Instruction {
+            program_id: VAMM_PROG_ID,
+            accounts: vec![
+                AccountMeta::new(mm.pubkey(), true),
+                AccountMeta::new(mkt_pda, false),
+                AccountMeta::new(mm_usdc, false),
+                AccountMeta::new(vault_usdc, false),
+                AccountMeta::new(mm_pos, false),
+                AccountMeta::new_readonly(SYSTEM_PROG, false),
+                AccountMeta::new_readonly(TOKEN_PROG, false),
+            ],
+            data: ds,
+        }]);
     }
 
     // 6. Capped Zero-Sum Funding when BOTH sides exist (oracle ~$380 > mark $300 -> Shorts pay Longs max 2 bps/hr!)
@@ -485,7 +465,9 @@ fn vamm_full_e2e_and_wash_trade_defense() {
         let cf_l = r_i128(md, 232);
         let cf_s = r_i128(md, 248);
         assert!(cf_s > 0 && cf_l < 0, "oracle > mark => shorts pay longs");
-        assert!(cf_s >= -cf_l, "V3: total received <= total paid (strict zero-sum)");
+        let loi = r_u64(md, 216) as i128;
+        let soi = r_u64(md, 224) as i128;
+        assert!(cf_s * soi >= (-cf_l) * loi, "V3: total received <= total paid (strict zero-sum)");
         // Max funding on $20k notional at 2 bps/hr is ~$5 — nowhere near 30% ($6,000)!
         let whale_funding_earned = ((-cf_l) * r_u64(md, 216) as i128) / 1_000_000_000_000i128;
         println!(
@@ -495,29 +477,7 @@ fn vamm_full_e2e_and_wash_trade_defense() {
         assert!(whale_funding_earned < 10_000_000, "funding strictly bounded < $10");
     }
 
-    // 7. ReanchorDepth (V6): succeeds when long_oi == short_oi and preserves EXACT mark price!
-    let mark_before_reanchor = market_mark_price(&svm, &mkt_pda);
-    {
-        let mut d = vec![6u8];
-        d.extend_from_slice(&4u64.to_le_bytes()); // 4x curve depth ($50k -> $200k!)
-        send_ok(
-            &mut svm,
-            &payer,
-            &[&payer],
-            &[Instruction {
-                program_id: VAMM_PROG_ID,
-                accounts: vec![AccountMeta::new(mkt_pda, false)],
-                data: d,
-            }],
-        );
-    }
-    assert_eq!(
-        market_mark_price(&svm, &mkt_pda),
-        mark_before_reanchor,
-        "V6: ReanchorDepth preserves exact mark price!"
-    );
-
-    // 8. Permissionless Liquidation test:
+    // 7. Permissionless Liquidation test:
     // Open a tight 3x Long ($100 margin, $295 notional), then push curve down with Shorts so Long drops below 10% maint!
     let (fragile_pos, _) = Address::find_program_address(
         &[b"pl_vamm_pos", mkt_pda.as_ref(), attacker.pubkey().as_ref(), &555u64.to_le_bytes()],
@@ -547,7 +507,7 @@ fn vamm_full_e2e_and_wash_trade_defense() {
             }],
         );
     }
-    // MM pushes curve down across 8 sequential 4%-impact shorts (simulating real market selloff -28%)
+    // MM pushes curve down across 8 sequential shorts (simulating real market selloff -28%)
     for k in 0..8u64 {
         let (sp, _) = Address::find_program_address(
             &[b"pl_vamm_pos", mkt_pda.as_ref(), mm.pubkey().as_ref(), &(700 + k).to_le_bytes()],
@@ -555,8 +515,8 @@ fn vamm_full_e2e_and_wash_trade_defense() {
         );
         let mut d = vec![2u8, SIDE_SHORT];
         d.extend_from_slice(&(700 + k).to_le_bytes());
-        d.extend_from_slice(&2_000_000_000u64.to_le_bytes());
-        d.extend_from_slice(&3_500_000_000u64.to_le_bytes());
+        d.extend_from_slice(&500_000_000u64.to_le_bytes());
+        d.extend_from_slice(&900_000_000u64.to_le_bytes());
         send_ok(
             &mut svm,
             &mm,

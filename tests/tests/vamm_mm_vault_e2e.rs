@@ -415,104 +415,28 @@ fn vamm_open_mm_vault_full_e2e() {
     );
     assert!(dave_minted < 1_000_000_000, "share price > $1.00 after profitable curve arb!");
 
-    // 8. Whale places $2,000 Long JitOrder; Vault #0 fills via Tag 5 JitFillOrder (0 curve move!)
-    let (jit_pda, _) = Address::find_program_address(
-        &[b"pl_vamm_jit", mkt_pda.as_ref(), whale.pubkey().as_ref(), &9u64.to_le_bytes()],
-        &VAMM_PROG_ID,
-    );
-    {
-        let mut d = vec![7u8, SIDE_LONG];
-        d.extend_from_slice(&9u64.to_le_bytes());
-        d.extend_from_slice(&1_000_000_000u64.to_le_bytes());
-        d.extend_from_slice(&2_000_000_000u64.to_le_bytes());
-        d.extend_from_slice(&310_000_000u64.to_le_bytes());
-        d.push(15u8);
-        send_ok(
-            &mut svm,
-            &whale,
-            &[&whale],
-            &[Instruction {
-                program_id: VAMM_PROG_ID,
-                accounts: vec![
-                    AccountMeta::new(whale.pubkey(), true),
-                    AccountMeta::new(mkt_pda, false),
-                    AccountMeta::new(whale_usdc, false),
-                    AccountMeta::new(mkt_vault, false),
-                    AccountMeta::new(jit_pda, false),
-                    AccountMeta::new_readonly(SYSTEM_PROG, false),
-                    AccountMeta::new_readonly(TOKEN_PROG, false),
-                ],
-                data: d,
-            }],
-        );
-    }
-    let (whale_pos, _) = Address::find_program_address(
-        &[b"pl_vamm_pos", mkt_pda.as_ref(), whale.pubkey().as_ref(), &88u64.to_le_bytes()],
-        &VAMM_PROG_ID,
-    );
-    let (vpos2, _) = Address::find_program_address(
-        &[b"pl_vamm_pos", mkt_pda.as_ref(), vault_auth.as_ref(), &2u64.to_le_bytes()],
-        &VAMM_PROG_ID,
-    );
-    {
-        let mut d = vec![5u8]; // Tag 5 JitFillOrder
-        d.extend_from_slice(&88u64.to_le_bytes()); // taker_pos_id
-        d.extend_from_slice(&305_000_000u64.to_le_bytes()); // exec_price $305 <= $310
-        d.extend_from_slice(&1_000_000_000u64.to_le_bytes()); // $1,000 maker collat
-        send_ok(
-            &mut svm,
-            &bot,
-            &[&bot],
-            &[Instruction {
-                program_id: VAULT_PROG_ID,
-                accounts: vec![
-                    AccountMeta::new_readonly(bot.pubkey(), true),
-                    AccountMeta::new(vault_pda, false),
-                    AccountMeta::new(vault_auth, false),
-                    AccountMeta::new(vault_usdc, false),
-                    AccountMeta::new(mkt_pda, false),
-                    AccountMeta::new(jit_pda, false),
-                    AccountMeta::new(whale.pubkey(), false),
-                    AccountMeta::new(mkt_vault, false),
-                    AccountMeta::new(whale_pos, false),
-                    AccountMeta::new(vpos2, false),
-                    AccountMeta::new_readonly(VAMM_PROG_ID, false),
-                    AccountMeta::new_readonly(SYSTEM_PROG, false),
-                    AccountMeta::new_readonly(TOKEN_PROG, false),
-                    AccountMeta::new_readonly(mkt_pda, false),
-                    AccountMeta::new_readonly(vpos1, false),
-                ],
-                data: d,
-            }],
-        );
-    }
-    assert_eq!(svm.get_account(&vault_pda).unwrap().data[227], 2, "active_count == 2");
-
-    // 9. Bot goes offline past unwind_timeout (100 slots) -> Alice PERMISSIONLESSLY unwinds BOTH slots!
+    // 8. Bot goes offline past unwind_timeout (100 slots) -> Alice PERMISSIONLESSLY unwinds slot 0!
     set_slot(&mut svm, 1200);
-    // Close slot 1 (vpos2) then slot 0 (vpos1)
-    for (idx, pos) in [(1u8, vpos2), (0u8, vpos1)] {
-        send_ok(
-            &mut svm,
-            &alice,
-            &[&alice],
-            &[Instruction {
-                program_id: VAULT_PROG_ID,
-                accounts: vec![
-                    AccountMeta::new_readonly(alice.pubkey(), true),
-                    AccountMeta::new(vault_pda, false),
-                    AccountMeta::new(vault_auth, false),
-                    AccountMeta::new(vault_usdc, false),
-                    AccountMeta::new(mkt_pda, false),
-                    AccountMeta::new(pos, false),
-                    AccountMeta::new(mkt_vault, false),
-                    AccountMeta::new_readonly(VAMM_PROG_ID, false),
-                    AccountMeta::new_readonly(TOKEN_PROG, false),
-                ],
-                data: vec![4u8, idx],
-            }],
-        );
-    }
+    send_ok(
+        &mut svm,
+        &alice,
+        &[&alice],
+        &[Instruction {
+            program_id: VAULT_PROG_ID,
+            accounts: vec![
+                AccountMeta::new_readonly(alice.pubkey(), true),
+                AccountMeta::new(vault_pda, false),
+                AccountMeta::new(vault_auth, false),
+                AccountMeta::new(vault_usdc, false),
+                AccountMeta::new(mkt_pda, false),
+                AccountMeta::new(vpos1, false),
+                AccountMeta::new(mkt_vault, false),
+                AccountMeta::new_readonly(VAMM_PROG_ID, false),
+                AccountMeta::new_readonly(TOKEN_PROG, false),
+            ],
+            data: vec![4u8, 0u8],
+        }],
+    );
     assert_eq!(svm.get_account(&vault_pda).unwrap().data[227], 0, "all active slots auto-pruned to 0!");
 
     // 10. All 3 LPs (Alice, Bob, Dave) withdraw 100% -> 0 dust trapped!

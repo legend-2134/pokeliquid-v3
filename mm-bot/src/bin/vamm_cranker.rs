@@ -115,7 +115,7 @@ fn main() {
     .unwrap();
     let vamm_prog = Address::from_str(
         &arg_val(&args, "--vamm-program")
-            .unwrap_or_else(|| "2WFyY2Uer6jaxijMJd4LWTjujzcBhCTCP4d1e9u11n4K".to_string()),
+            .unwrap_or_else(|| "8F6GENmgf8xe4WQctcZD6AgYZsYFCMreom7h5kEjjVi1".to_string()),
     )
     .unwrap();
     let manifest_path = arg_val(&args, "--manifest")

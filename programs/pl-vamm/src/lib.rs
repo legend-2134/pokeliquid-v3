@@ -1,21 +1,20 @@
 #![no_std]
 #![allow(unexpected_cfgs)]
 
-//! Pokeliquid v3.5 — `pl-vamm` (Zero-Seed, Zero-OI-Cap, Wash-Trade-Proof vAMM Perpetuals,
+//! Pokeliquid v3.6 — `pl-vamm` (Zero-Seed, Zero-OI-Cap, Wash-Trade-Proof vAMM Perpetuals,
 //! Pinocchio sBPFv3).
 //!
-//! Nine instructions (`Tag 0..8`), zero admin keys, $0 required protocol seed, SPL Token + System
-//! CPIs only:
+//! Six hardened instructions (`Tag 0..5`), zero admin keys, $0 required protocol seed, SPL Token +
+//! System CPIs only:
 //! - `Tag 0 CreateVammMarket`: permissionless market creation bound to a live `pl-oracle` PDA.
 //! - `Tag 1 ApplyFunding`: permissionless strictly zero-sum, hard-capped oracle funding crank.
 //! - `Tag 2 OpenPosition`: instant isolated-margin Long/Short fill on the virtual curve (`x*y >= k`).
 //! - `Tag 3 ClosePosition`: instant curve close settling curve PnL + funding with bounded solvency.
 //! - `Tag 4 AddMargin`: top up isolated margin on an open position.
 //! - `Tag 5 Liquidate`: permissionless maintenance-margin liquidation with liquidator bounty.
-//! - `Tag 6 ReanchorDepth`: permissionless curve depth scaling when `long_oi == short_oi`.
-//! - `Tag 7 PlaceJitOrder`: escrow margin for a 2-second zero-slippage JIT maker auction.
-//! - `Tag 8 FillOrCancelJitOrder`: permissionless maker/Vault #0 fill (`mode=0`) or refund (`mode=1`).
 //!
+//! Tags >= 6 (legacy ReanchorDepth / JIT instructions) are permanently removed so every Position
+//! PDA's base size `dx` is strictly derived from the Lean-verified `x*y = k` curve.
 //! Pure arithmetic functions match `formal/Pokeliquid/Vamm.lean` verbatim.
 
 use pinocchio::{
@@ -45,17 +44,14 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
 
 pub const MARKET_DISC: [u8; 8] = *b"PLVAMM01";
 pub const POS_DISC: [u8; 8] = *b"PLVPOS01";
-pub const JIT_DISC: [u8; 8] = *b"PLVJIT01";
 pub const ORACLE_DISC: [u8; 8] = *b"PLORCL01";
 
 pub const MARKET_SEED: &[u8] = b"pl_vamm_mkt";
 pub const VAULT_SEED: &[u8] = b"pl_vamm_vault";
 pub const POS_SEED: &[u8] = b"pl_vamm_pos";
-pub const JIT_SEED: &[u8] = b"pl_vamm_jit";
 
 pub const MARKET_SIZE: usize = 352;
 pub const POS_SIZE: usize = 144;
-pub const JIT_SIZE: usize = 128;
 pub const ORACLE_SIZE: usize = 184;
 pub const SPL_TOKEN_ACC_SIZE: usize = 165;
 
@@ -67,6 +63,7 @@ pub const MAX_LEVERAGE_CAP: u64 = 10;
 pub const MAX_TAKER_FEE_BPS: u64 = 200;
 pub const MAX_FUNDING_BPS_CAP: u64 = 10;
 pub const MIN_QUOTE_DEPTH: u64 = 1_000_000_000; // $1,000 min virtual depth
+pub const MAX_QUOTE_DEPTH: u64 = 10_000_000_000_000; // $10,000,000 max virtual depth (overflow guard)
 pub const MIN_COLLATERAL: u64 = 1_000_000; // $1.00 min margin
 
 pub const SIDE_LONG: u8 = 0;
@@ -122,17 +119,6 @@ const P_ENTRY_FUNDING: usize = 104;
 const P_SIDE: usize = 120;
 const P_BUMP: usize = 121;
 
-// JitOrder offsets (128 bytes)
-const J_DISC: usize = 0;
-const J_MARKET: usize = 8;
-const J_OWNER: usize = 40;
-const J_ORDER_ID: usize = 72;
-const J_COLLATERAL: usize = 80;
-const J_NOTIONAL: usize = 88;
-const J_LIMIT_PRICE: usize = 96;
-const J_EXPIRY_SLOT: usize = 104;
-const J_SIDE: usize = 112;
-const J_BUMP: usize = 113;
 
 // Error codes (9001..9015)
 pub const ERR_INVALID_CONFIG: u32 = 9001;
@@ -503,9 +489,6 @@ pub fn process_instruction(
         3 => ix_close_position(program_id, accounts),
         4 => ix_add_margin(program_id, accounts, &data[1..]),
         5 => ix_liquidate(program_id, accounts),
-        6 => ix_reanchor_depth(program_id, accounts, &data[1..]),
-        7 => ix_place_jit_order(program_id, accounts, &data[1..]),
-        8 => ix_fill_or_cancel_jit(program_id, accounts, &data[1..]),
         _ => Err(err(ERR_UNKNOWN_TAG)),
     }
 }
@@ -540,6 +523,7 @@ fn ix_create_market(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) 
     let max_tx_impact_bps = r_u64(args, 81);
 
     if init_y < MIN_QUOTE_DEPTH
+        || init_y > MAX_QUOTE_DEPTH
         || max_lev == 0
         || max_lev > MAX_LEVERAGE_CAP
         || maint_bps < 500
@@ -748,6 +732,9 @@ fn ix_open_position(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) 
             return Err(err(ERR_IMPACT_EXCEEDED));
         }
         let dx: u64 = dx_u128.try_into().map_err(|_| err(ERR_OVERFLOW))?;
+        if dx == 0 {
+            return Err(err(ERR_ZERO_AMOUNT));
+        }
         let entry_funding = if side == SIDE_LONG {
             r_i128(&d, M_CUM_FUND_LONG)
         } else {
@@ -1082,318 +1069,4 @@ fn ix_liquidate(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult 
     ];
     cpi_spl_transfer_pda(vault_usdc, liquidator_usdc, market, bounty_paid, &mkt_seeds)?;
     close_pda(pos_pda, liquidator)
-}
-
-// ---------------------------------------------------------------------------------------------------------
-// Tag 6: ReanchorDepth (permissionless `c * X, c * Y` scaling ONLY when `long_oi == short_oi`)
-// Data[1..]: scale_mult(8) (`2..=10`)
-// Accounts: [market(w)]
-// ---------------------------------------------------------------------------------------------------------
-
-fn ix_reanchor_depth(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -> ProgramResult {
-    if args.len() != 8 || accounts.is_empty() {
-        return Err(err(ERR_INVALID_CONFIG));
-    }
-    let market = &accounts[0];
-    verify_market_acct(program_id, market)?;
-    let mult = r_u64(args, 0) as u128;
-    if !(2..=10).contains(&mult) {
-        return Err(err(ERR_INVALID_CONFIG));
-    }
-    let mut md = market.try_borrow_mut_data()?;
-    if r_u64(&md, M_LONG_OI) != r_u64(&md, M_SHORT_OI) {
-        return Err(err(ERR_NET_OI_NONZERO));
-    }
-    let x_new = r_u128(&md, M_BASE_X).checked_mul(mult).ok_or(err(ERR_OVERFLOW))?;
-    let y_new = r_u128(&md, M_QUOTE_Y).checked_mul(mult).ok_or(err(ERR_OVERFLOW))?;
-    w_u128(&mut md, M_BASE_X, x_new);
-    w_u128(&mut md, M_QUOTE_Y, y_new);
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------------------------------------
-// Tag 7: PlaceJitOrder (2-second zero-slippage maker auction)
-// Data[1..]: side(1) + order_id(8) + collateral(8) + notional(8) + limit_price(8) + ttl_slots(1) = 34 B
-// Accounts: [owner(s,w), market(w), owner_usdc(w), vault_usdc(w), jit_pda(w), system, token]
-// ---------------------------------------------------------------------------------------------------------
-
-fn ix_place_jit_order(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -> ProgramResult {
-    if args.len() != 34 || accounts.len() < 7 {
-        return Err(err(ERR_INVALID_CONFIG));
-    }
-    let owner = &accounts[0];
-    let market = &accounts[1];
-    let owner_usdc = &accounts[2];
-    let vault_usdc = &accounts[3];
-    let jit_pda = &accounts[4];
-    if !owner.is_signer() || jit_pda.data_len() != 0 {
-        return Err(err(ERR_BAD_ACCOUNT));
-    }
-    verify_market_acct(program_id, market)?;
-
-    let side = args[0];
-    let order_id = r_u64(args, 1);
-    let collateral = r_u64(args, 9);
-    let notional = r_u64(args, 17);
-    let limit_price = r_u64(args, 25);
-    let ttl_slots = (args[33] as u64).clamp(2, 30);
-    if side > SIDE_SHORT || collateral < MIN_COLLATERAL || notional < collateral || limit_price == 0 {
-        return Err(err(ERR_INVALID_CONFIG));
-    }
-
-    {
-        let md = market.try_borrow_data()?;
-        if &r_pk(&md, M_VAULT_USDC) != vault_usdc.key() {
-            return Err(err(ERR_BAD_ACCOUNT));
-        }
-        let max_lev = r_u64(&md, M_MAX_LEV);
-        if (notional as u128) > (collateral as u128) * (max_lev as u128) {
-            return Err(err(ERR_LEVERAGE_EXCEEDED));
-        }
-    }
-
-    let oid_b = order_id.to_le_bytes();
-    let (exp_jit, jit_bump) =
-        find_program_address(&[JIT_SEED, market.key(), owner.key(), &oid_b], program_id);
-    if &exp_jit != jit_pda.key() {
-        return Err(err(ERR_BAD_ACCOUNT));
-    }
-
-    cpi_spl_transfer_user(owner_usdc, vault_usdc, owner, collateral)?;
-
-    let jb = [jit_bump];
-    let jit_seeds = [
-        Seed::from(JIT_SEED),
-        Seed::from(market.key().as_ref()),
-        Seed::from(owner.key().as_ref()),
-        Seed::from(&oid_b[..]),
-        Seed::from(&jb[..]),
-    ];
-    cpi_create_pda(owner, jit_pda, program_id, JIT_SIZE, &jit_seeds)?;
-
-    let expiry = Clock::get()?.slot.saturating_add(ttl_slots);
-    let mut jd = jit_pda.try_borrow_mut_data()?;
-    jd[J_DISC..J_DISC + 8].copy_from_slice(&JIT_DISC);
-    jd[J_MARKET..J_MARKET + 32].copy_from_slice(market.key());
-    jd[J_OWNER..J_OWNER + 32].copy_from_slice(owner.key());
-    w_u64(&mut jd, J_ORDER_ID, order_id);
-    w_u64(&mut jd, J_COLLATERAL, collateral);
-    w_u64(&mut jd, J_NOTIONAL, notional);
-    w_u64(&mut jd, J_LIMIT_PRICE, limit_price);
-    w_u64(&mut jd, J_EXPIRY_SLOT, expiry);
-    jd[J_SIDE] = side;
-    jd[J_BUMP] = jit_bump;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------------------------------------
-// Tag 8: FillOrCancelJitOrder
-//   mode=0 (Fill): Data[1..]: mode(1) + taker_pos_id(8) + maker_pos_id(8) + exec_price(8) + maker_collat(8) = 33 B
-//     Accounts: [maker(s,w), market(w), jit_pda(w), taker_owner(w), maker_usdc(w), vault_usdc(w),
-//                taker_pos_pda(w), maker_pos_pda(w), system, token]
-//   mode=1 (Cancel): Data[1..]: mode(1) = 1 B
-//     Accounts: [owner(s,w), market(w), jit_pda(w), vault_usdc(w), owner_usdc(w), token]
-// ---------------------------------------------------------------------------------------------------------
-
-fn ix_fill_or_cancel_jit(program_id: &Pubkey, accounts: &[AccountInfo], args: &[u8]) -> ProgramResult {
-    if args.is_empty() {
-        return Err(err(ERR_INVALID_CONFIG));
-    }
-    let mode = args[0];
-    if mode == 1 {
-        if accounts.len() < 6 {
-            return Err(err(ERR_BAD_ACCOUNT));
-        }
-        let owner = &accounts[0];
-        let market = &accounts[1];
-        let jit_pda = &accounts[2];
-        let vault_usdc = &accounts[3];
-        let owner_usdc = &accounts[4];
-        if !owner.is_signer() || !jit_pda.is_owned_by(program_id) || jit_pda.data_len() != JIT_SIZE {
-            return Err(err(ERR_BAD_ACCOUNT));
-        }
-        verify_market_acct(program_id, market)?;
-        let collateral = {
-            let jd = jit_pda.try_borrow_data()?;
-            if jd[J_DISC..J_DISC + 8] != JIT_DISC
-                || &r_pk(&jd, J_MARKET) != market.key()
-                || &r_pk(&jd, J_OWNER) != owner.key()
-            {
-                return Err(err(ERR_BAD_ACCOUNT));
-            }
-            r_u64(&jd, J_COLLATERAL)
-        };
-        let (oracle_acct, nonce, mkt_bump) = {
-            let md = market.try_borrow_data()?;
-            if &r_pk(&md, M_VAULT_USDC) != vault_usdc.key() {
-                return Err(err(ERR_BAD_ACCOUNT));
-            }
-            (r_pk(&md, M_ORACLE_ACCT), md[M_NONCE], md[M_BUMP])
-        };
-        let nonce_b = [nonce];
-        let mb = [mkt_bump];
-        let mkt_seeds = [
-            Seed::from(MARKET_SEED),
-            Seed::from(oracle_acct.as_ref()),
-            Seed::from(&nonce_b[..]),
-            Seed::from(&mb[..]),
-        ];
-        cpi_spl_transfer_pda(vault_usdc, owner_usdc, market, collateral, &mkt_seeds)?;
-        return close_pda(jit_pda, owner);
-    }
-
-    if mode != 0 || args.len() != 33 || accounts.len() < 10 {
-        return Err(err(ERR_INVALID_CONFIG));
-    }
-    let maker = &accounts[0];
-    let market = &accounts[1];
-    let jit_pda = &accounts[2];
-    let taker_owner = &accounts[3];
-    let maker_usdc = &accounts[4];
-    let vault_usdc = &accounts[5];
-    let taker_pos = &accounts[6];
-    let maker_pos = &accounts[7];
-    if !maker.is_signer()
-        || !jit_pda.is_owned_by(program_id)
-        || jit_pda.data_len() != JIT_SIZE
-        || taker_pos.data_len() != 0
-        || maker_pos.data_len() != 0
-    {
-        return Err(err(ERR_BAD_ACCOUNT));
-    }
-    verify_market_acct(program_id, market)?;
-
-    let taker_pos_id = r_u64(args, 1);
-    let maker_pos_id = r_u64(args, 9);
-    let exec_price = r_u64(args, 17);
-    let maker_collat = r_u64(args, 25);
-    if exec_price == 0 || maker_collat < MIN_COLLATERAL {
-        return Err(err(ERR_INVALID_CONFIG));
-    }
-
-    let (taker_side, taker_collat, notional, limit_price, expiry_slot) = {
-        let jd = jit_pda.try_borrow_data()?;
-        if jd[J_DISC..J_DISC + 8] != JIT_DISC
-            || &r_pk(&jd, J_MARKET) != market.key()
-            || &r_pk(&jd, J_OWNER) != taker_owner.key()
-        {
-            return Err(err(ERR_BAD_ACCOUNT));
-        }
-        (
-            jd[J_SIDE],
-            r_u64(&jd, J_COLLATERAL),
-            r_u64(&jd, J_NOTIONAL),
-            r_u64(&jd, J_LIMIT_PRICE),
-            r_u64(&jd, J_EXPIRY_SLOT),
-        )
-    };
-    if Clock::get()?.slot > expiry_slot {
-        return Err(err(ERR_JIT_EXPIRED));
-    }
-    if (taker_side == SIDE_LONG && exec_price > limit_price)
-        || (taker_side == SIDE_SHORT && exec_price < limit_price)
-    {
-        return Err(err(ERR_LIMIT_PRICE));
-    }
-    let maker_side = 1 - taker_side;
-
-    let (dx, cf_taker, cf_maker) = {
-        let md = market.try_borrow_data()?;
-        if &r_pk(&md, M_VAULT_USDC) != vault_usdc.key() {
-            return Err(err(ERR_BAD_ACCOUNT));
-        }
-        let max_lev = r_u64(&md, M_MAX_LEV);
-        if (notional as u128) > (maker_collat as u128) * (max_lev as u128) {
-            return Err(err(ERR_LEVERAGE_EXCEEDED));
-        }
-        let dx_u128 = mul_div_floor_u128(notional as u128, PRICE_SCALE, exec_price as u128)
-            .ok_or(err(ERR_OVERFLOW))?;
-        if dx_u128 == 0 {
-            return Err(err(ERR_ZERO_AMOUNT));
-        }
-        let dx: u64 = dx_u128.try_into().map_err(|_| err(ERR_OVERFLOW))?;
-        let cf_l = r_i128(&md, M_CUM_FUND_LONG);
-        let cf_s = r_i128(&md, M_CUM_FUND_SHORT);
-        let (cft, cfm) = if taker_side == SIDE_LONG { (cf_l, cf_s) } else { (cf_s, cf_l) };
-        (dx, cft, cfm)
-    };
-
-    let tpid_b = taker_pos_id.to_le_bytes();
-    let (exp_tp, tp_bump) =
-        find_program_address(&[POS_SEED, market.key(), taker_owner.key(), &tpid_b], program_id);
-    if &exp_tp != taker_pos.key() {
-        return Err(err(ERR_BAD_ACCOUNT));
-    }
-    let mpid_b = maker_pos_id.to_le_bytes();
-    let (exp_mp, mp_bump) =
-        find_program_address(&[POS_SEED, market.key(), maker.key(), &mpid_b], program_id);
-    if &exp_mp != maker_pos.key() {
-        return Err(err(ERR_BAD_ACCOUNT));
-    }
-
-    cpi_spl_transfer_user(maker_usdc, vault_usdc, maker, maker_collat)?;
-
-    let tpb = [tp_bump];
-    let tp_seeds = [
-        Seed::from(POS_SEED),
-        Seed::from(market.key().as_ref()),
-        Seed::from(taker_owner.key().as_ref()),
-        Seed::from(&tpid_b[..]),
-        Seed::from(&tpb[..]),
-    ];
-    cpi_create_pda(maker, taker_pos, program_id, POS_SIZE, &tp_seeds)?;
-
-    let mpb = [mp_bump];
-    let mp_seeds = [
-        Seed::from(POS_SEED),
-        Seed::from(market.key().as_ref()),
-        Seed::from(maker.key().as_ref()),
-        Seed::from(&mpid_b[..]),
-        Seed::from(&mpb[..]),
-    ];
-    cpi_create_pda(maker, maker_pos, program_id, POS_SIZE, &mp_seeds)?;
-
-    // V7: JIT match leaves vAMM curve (X, Y) completely untouched and adds +dx to BOTH L & S OI!
-    {
-        let mut md = market.try_borrow_mut_data()?;
-        let loi = r_u64(&md, M_LONG_OI).checked_add(dx).ok_or(err(ERR_OVERFLOW))?;
-        let soi = r_u64(&md, M_SHORT_OI).checked_add(dx).ok_or(err(ERR_OVERFLOW))?;
-        let tot = r_u64(&md, M_TOTAL_COLLAT)
-            .checked_add(taker_collat)
-            .ok_or(err(ERR_OVERFLOW))?
-            .checked_add(maker_collat)
-            .ok_or(err(ERR_OVERFLOW))?;
-        w_u64(&mut md, M_LONG_OI, loi);
-        w_u64(&mut md, M_SHORT_OI, soi);
-        w_u64(&mut md, M_TOTAL_COLLAT, tot);
-    }
-
-    {
-        let mut td = taker_pos.try_borrow_mut_data()?;
-        td[P_DISC..P_DISC + 8].copy_from_slice(&POS_DISC);
-        td[P_MARKET..P_MARKET + 32].copy_from_slice(market.key());
-        td[P_OWNER..P_OWNER + 32].copy_from_slice(taker_owner.key());
-        w_u64(&mut td, P_POS_ID, taker_pos_id);
-        w_u64(&mut td, P_BASE_SIZE, dx);
-        w_u64(&mut td, P_ENTRY_NOTIONAL, notional);
-        w_u64(&mut td, P_COLLATERAL, taker_collat);
-        w_i128(&mut td, P_ENTRY_FUNDING, cf_taker);
-        td[P_SIDE] = taker_side;
-        td[P_BUMP] = tp_bump;
-    }
-    {
-        let mut md = maker_pos.try_borrow_mut_data()?;
-        md[P_DISC..P_DISC + 8].copy_from_slice(&POS_DISC);
-        md[P_MARKET..P_MARKET + 32].copy_from_slice(market.key());
-        md[P_OWNER..P_OWNER + 32].copy_from_slice(maker.key());
-        w_u64(&mut md, P_POS_ID, maker_pos_id);
-        w_u64(&mut md, P_BASE_SIZE, dx);
-        w_u64(&mut md, P_ENTRY_NOTIONAL, notional);
-        w_u64(&mut md, P_COLLATERAL, maker_collat);
-        w_i128(&mut md, P_ENTRY_FUNDING, cf_maker);
-        md[P_SIDE] = maker_side;
-        md[P_BUMP] = mp_bump;
-    }
-
-    close_pda(jit_pda, taker_owner)
 }

@@ -1,7 +1,7 @@
 # Pokeliquid v3.5 — Immutable, Formally Verified Pokémon Card Perpetuals on Solana
 
 [![Website](https://img.shields.io/badge/Live-pokeliquid.xyz-3fb96a)](https://www.pokeliquid.xyz)
-[![Solana](https://img.shields.io/badge/Solana-Mainnet%20Immutable-9945FF)](https://solscan.io/account/2WFyY2Uer6jaxijMJd4LWTjujzcBhCTCP4d1e9u11n4K)
+[![Solana](https://img.shields.io/badge/Solana-Mainnet%20Immutable-9945FF)](https://solscan.io/account/8F6GENmgf8xe4WQctcZD6AgYZsYFCMreom7h5kEjjVi1)
 [![Lean 4](https://img.shields.io/badge/Lean%204-74%20Math%20%2B%2038%20Bytecode%20Theorems-blue)](./formal)
 
 Pokeliquid v3.5 is a zero-custody, zero-seed, zero-OI-cap virtual AMM perpetuals protocol for Pokémon cards, sealed products, and indexes on **Solana Mainnet**. Every core invariant is formally proven in **Lean 4** and verified down to deployed **sBPF v3 bytecode** with **`lean-svm`** across dual independent kernels (`leanchecker` + `nanoda_bin`, `0 sorry`, `0` custom axioms).
@@ -15,7 +15,7 @@ All three Solana Mainnet program upgrade authorities have been **permanently bur
 | Program | Mainnet Program ID | Size | Deployed SHA-256 | Upgrade Authority | Solscan |
 | :--- | :--- | ---: | :--- | :--- | :--- |
 | **`pl-oracle`** | `UwSAmE9q5LYXvZ9fuPWL8KqgR2xsSrvxqHMYBNy66Yz` | `28,032 B` | `a6d078176948300073d1899e62debf68a5395cd9aec7b469599eed8c5b84bb03` | **`none` (`--final`)** | [View ↗](https://solscan.io/account/UwSAmE9q5LYXvZ9fuPWL8KqgR2xsSrvxqHMYBNy66Yz) |
-| **`pl-vamm`** | `2WFyY2Uer6jaxijMJd4LWTjujzcBhCTCP4d1e9u11n4K` | `65,600 B` | `867fd48b14e91a31307fe7e3a6ed17958593a52095f666759c4e972f4bdc8cce` | **`none` (`--final`)** | [View ↗](https://solscan.io/account/2WFyY2Uer6jaxijMJd4LWTjujzcBhCTCP4d1e9u11n4K) |
+| **`pl-vamm`** | `8F6GENmgf8xe4WQctcZD6AgYZsYFCMreom7h5kEjjVi1` | `53,312 B` | `7136bc9f76d849cf28fbc58f5fb2762b688860c493773fb172413caa4850d52e` | **`none` (`--final`)** | [View ↗](https://solscan.io/account/8F6GENmgf8xe4WQctcZD6AgYZsYFCMreom7h5kEjjVi1) |
 | **`pl-mm-vault`** | `FkJodVZudvfkG4Ay9GGd7rguG1G1X3J5McainCt6cji3` | `48,792 B` | `70fdb924f46b7c62afbe6c8009c9274852e06afd446f27f0da79c991fbbd1b40` | **`none` (`--final`)** | [View ↗](https://solscan.io/account/FkJodVZudvfkG4Ay9GGd7rguG1G1X3J5McainCt6cji3) |
 
 ### Live Open Non-Custodial vAMM MM Vault #0 (`PLVMVT01`)
@@ -42,7 +42,7 @@ All three Solana Mainnet program upgrade authorities have been **permanently bur
 ### 1. Verify On-Chain Bytecode Matches This Repo's Proven Binaries
 ```bash
 solana program dump UwSAmE9q5LYXvZ9fuPWL8KqgR2xsSrvxqHMYBNy66Yz /tmp/onchain_oracle.so --url https://api.mainnet-beta.solana.com
-solana program dump 2WFyY2Uer6jaxijMJd4LWTjujzcBhCTCP4d1e9u11n4K /tmp/onchain_vamm.so --url https://api.mainnet-beta.solana.com
+solana program dump 8F6GENmgf8xe4WQctcZD6AgYZsYFCMreom7h5kEjjVi1 /tmp/onchain_vamm.so --url https://api.mainnet-beta.solana.com
 solana program dump FkJodVZudvfkG4Ay9GGd7rguG1G1X3J5McainCt6cji3 /tmp/onchain_vault.so --url https://api.mainnet-beta.solana.com
 sha256sum /tmp/onchain_*.so formal/bytecode-proofs/bin/pl_{oracle,vamm,mm_vault}.so
 ```

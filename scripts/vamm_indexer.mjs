@@ -23,7 +23,7 @@ const { Connection, PublicKey } = require("/home/qwen/src/poke-liquid/app/node_m
 const bs58 = require("/home/qwen/src/poke-liquid/app/node_modules/bs58");
 
 const PL_ORACLE = new PublicKey("UwSAmE9q5LYXvZ9fuPWL8KqgR2xsSrvxqHMYBNy66Yz");
-const PL_VAMM = new PublicKey("2WFyY2Uer6jaxijMJd4LWTjujzcBhCTCP4d1e9u11n4K");
+const PL_VAMM = new PublicKey("8F6GENmgf8xe4WQctcZD6AgYZsYFCMreom7h5kEjjVi1");
 const MEMO_PROGRAM = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
 const PL_ATTESTOR = "3Q2p6c5B48yV3P1B9t38tK1b3c1A5hN7M6n8u2a5w6e2"; // checked dynamically from attestor.json below
 const USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
